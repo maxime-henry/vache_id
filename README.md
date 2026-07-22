@@ -1,7 +1,7 @@
 # 🐄 Cow Re-Identification with Computer Vision
 
 A PyTorch-based framework for **individual cow re-identification** from handheld mobile photos,
-developed as part of a practical course at TU Munich — Grünschwaige Research Farm.
+developed as part of a practical project at HSWT — Grünschwaige Research Farm.
 
 ---
 
