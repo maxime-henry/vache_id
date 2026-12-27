@@ -1,0 +1,217 @@
+import { histogram } from "./charts.js";
+import { howItWorks } from "./how.js";
+import {
+  api, busy, button, date, empty, h, hero, ndjson, percent, progress, refresh, store, tip, toast, put } from "./core.js";
+
+const HELP = {
+  rank1: "Part des photos dont la vraie vache arrive en tête du classement des scores.",
+  rank5: "Part des photos dont la vraie vache est parmi les 5 premières. Utile pour savoir si le modèle « hésite » entre quelques vaches.",
+  mAP: "mean Average Precision : récompense le fait de classer toutes les photos de la bonne vache avant celles des autres. Plus exigeant que Rank-1 ; 100 % = classement parfait.",
+  openSet: "Part des décisions correctes au threshold calibré, en comptant les vaches connues bien nommées et les vaches inconnues bien rejetées. Le chiffre le plus proche de l'usage réel.",
+  bestEpoch: "L'epoch dont les poids ont été conservés : celle qui a obtenu le meilleur résultat sur les photos held-out.",
+  heldOut: "Held-out = mesuré sur des photos mises de côté, que le modèle n'a jamais vues à l'entraînement. Le petit chiffre coloré est l'écart en points par rapport au modèle de départ.",
+};
+
+export default function modelsView(root) {
+  const list = h("div", { class: "model-list" });
+  const catalog = h("div", { class: "grid three" });
+  const reports = new Map();
+  root.append(
+    hero("Modèles", "Partez d'un réseau pré-entraîné, puis faites-en le fine-tuning sur votre troupeau. Chaque modèle garde son propre threshold et son propre index de photos."),
+    list,
+    h("h2", { class: "section-title" }, "Ajouter un modèle pré-entraîné",
+      tip("Pré-entraîné = déjà entraîné sur des millions d'images génériques. Il sait extraire des features visuelles utiles (formes, textures, motifs) sans rien connaître de vos vaches. Le fine-tuning l'adapte ensuite à votre troupeau.")),
+    h("p", { class: "section-lead" }, "Les poids sont téléchargés une seule fois depuis Internet, puis tout tourne sur cet ordinateur."),
+    catalog,
+    howItWorks(),
+  );
+
+  function renderCatalog(backbones) {
+    put(catalog, ...Object.entries(backbones).map(([id, backbone]) => {
+      const add = button("Ajouter", () => busy(add, async () => {
+        const model = await api("/models", { method: "POST", body: { backbone: id } });
+        await refresh("models", "status");
+        toast(`${model.name} est prêt.`);
+      }, "Téléchargement…"), id === "dinov2" ? "primary" : "secondary");
+      return h("article", { class: "card backbone" },
+        id === "dinov2" ? h("span", { class: "badge blue" }, "Recommandé") : null,
+        h("h3", {}, backbone.label), h("p", { class: "muted" }, backbone.summary),
+        h("div", { class: "row between" }, h("span", { class: "caption" }, `${backbone.download_mb} Mo à télécharger`), add));
+    }));
+  }
+
+  function metricsLine(model) {
+    const { epochs, baseline, best_epoch: bestEpoch, evaluation } = model.metrics;
+    const lines = [];
+    const best = epochs?.find((entry) => entry.epoch === bestEpoch);
+    if (best?.rank1 != null) {
+      lines.push(h("div", { class: "stat-row" },
+        stat("Rank-1 held-out", percent(best.rank1), baseline && delta(best.rank1, baseline.rank1), `${HELP.rank1} ${HELP.heldOut}`),
+        stat("mAP held-out", percent(best.mAP), baseline && delta(best.mAP, baseline.mAP), `${HELP.mAP} ${HELP.heldOut}`),
+        best.open_set_accuracy != null
+          ? stat("Open-set accuracy", percent(best.open_set_accuracy), baseline && delta(best.open_set_accuracy, baseline.open_set_accuracy), `${HELP.openSet} ${HELP.heldOut}`)
+          : null,
+        stat("Meilleure epoch", `${bestEpoch} sur ${epochs.length}`, null, HELP.bestEpoch)));
+    }
+    if (evaluation) {
+      lines.push(h("p", { class: "caption" },
+        `Dernière évaluation sur le troupeau : Rank-1 ${percent(evaluation.rank1)} · mAP ${percent(evaluation.mAP)} sur ${evaluation.queries} photos.`));
+    }
+    return lines;
+  }
+
+  function stat(label, value, extra, help) {
+    return h("div", { class: "stat" }, h("span", { class: "stat-value" }, value, extra), h("span", { class: "stat-label" }, label, help && tip(help)));
+  }
+
+  function delta(after, before) {
+    const change = Math.round((after - before) * 100);
+    return h("span", { class: `delta ${change > 0 ? "up" : change < 0 ? "down" : ""}` }, `${change > 0 ? "+" : ""}${change}`);
+  }
+
+  function chips(settings) {
+    if (!settings.epochs) return null;
+    const scope = { head: "Head uniquement", last: "Derniers blocs", full: "Réseau complet" }[settings.scope];
+    return h("div", { class: "chips" }, [
+      scope, `${settings.epochs} epochs`, `Learning rate ${settings.learning_rate}`,
+      `Batch ${settings.cows_per_batch}×${settings.photos_per_cow}`, `Triplet margin ${settings.margin}`,
+      `${Math.round(settings.holdout * 100)} % held-out`,
+    ].map((text) => h("span", { class: "chip" }, text)));
+  }
+
+  function renderList() {
+    if (!store.models.length) {
+      put(list, empty("Aucun modèle", "Ajoutez DINOv2 ci-dessous. Il distingue bien les motifs de robe sans aucun entraînement."));
+      return;
+    }
+    const names = new Map(store.models.map((model) => [model.id, model.name]));
+    put(list, ...[...store.models].reverse().map((model) => {
+      const panel = h("div", { class: "evaluation" });
+      const evaluate = button("Évaluer sur le troupeau", () => runEvaluation(model, panel, evaluate), "secondary small",
+        { title: "Compare chaque photo du troupeau à toutes les autres pour mesurer le modèle et choisir un threshold." });
+      const actions = h("div", { class: "row" },
+        evaluate,
+        h("a", { class: "button secondary small", href: `#/test/${model.id}` }, "Tester"),
+        model.default ? null : button("Définir par défaut", () => update(model, { default: true }), "secondary small"),
+        button("Renommer", () => {
+          const name = prompt("Nom du modèle", model.name);
+          if (name && name !== model.name) update(model, { name });
+        }, "plain small"),
+        button("Supprimer", () => {
+          if (confirm(`Supprimer ${model.name} ? Son fichier et son index de photos seront effacés.`)) remove(model);
+        }, "plain small danger"));
+      const card = h("article", { class: "card model" },
+        h("div", { class: "row between wrap" },
+          h("div", {},
+            h("div", { class: "row" }, h("h3", {}, model.name),
+              model.default ? h("span", { class: "badge blue" }, "Par défaut") : null,
+              h("span", { class: "badge" }, model.parent_id ? "Fine-tuné" : "Pré-entraîné")),
+            h("p", { class: "caption" }, [
+              model.backbone_label, `${model.embed_dim} features`, date(model.created_at),
+              model.parent_id ? `issu de ${names.get(model.parent_id) ?? "un modèle supprimé"}` : null,
+              model.threshold != null ? `threshold ${model.threshold.toFixed(3)}` : "pas encore de threshold",
+            ].filter(Boolean).join(" · "))),
+          actions),
+        metricsLine(model),
+        chips(model.settings),
+        panel);
+      if (reports.has(model.id)) showReport(model, panel, reports.get(model.id));
+      return card;
+    }));
+  }
+
+  async function update(model, body) {
+    try {
+      await api(`/models/${model.id}`, { method: "PATCH", body });
+      await refresh("models", "status");
+    } catch (error) {
+      toast(error.message, "error");
+    }
+  }
+
+  async function remove(model) {
+    try {
+      await api(`/models/${model.id}`, { method: "DELETE" });
+      reports.delete(model.id);
+      await refresh("models", "status");
+      toast(`${model.name} a été supprimé.`);
+    } catch (error) {
+      toast(error.message, "error");
+    }
+  }
+
+  async function runEvaluation(model, panel, trigger) {
+    trigger.disabled = true;
+    put(panel, progress(0, "Préparation…"));
+    try {
+      for await (const event of ndjson(`/models/${model.id}/evaluate`)) {
+        if (event.type === "locating") {
+          put(panel, progress(event.done / Math.max(event.total, 1), `Détection des vaches sur les photos du troupeau · ${event.done} sur ${event.total}`));
+        } else if (event.type === "indexing") {
+          put(panel, progress(event.done / Math.max(event.total, 1), `Calcul des embeddings du troupeau · ${event.done} sur ${event.total}`));
+        } else if (event.type === "report") {
+          reports.set(model.id, event);
+          showReport(model, panel, event);
+        }
+      }
+    } catch (error) {
+      put(panel, h("p", { class: "notice error" }, error.message));
+    } finally {
+      trigger.disabled = false;
+    }
+  }
+
+  function showReport(model, panel, report) {
+    let threshold = model.threshold ?? report.threshold;
+    const chart = histogram({ genuine: report.genuine, impostor: report.impostor });
+    const readout = h("p", { class: "readout" });
+    const use = button("", () => update(model, { threshold }), "primary small");
+    const value = h("output");
+    const range = h("input", {
+      type: "range", min: -0.2, max: 1, step: 0.005, value: threshold,
+      onInput: () => { threshold = Number(range.value); sync(); },
+    });
+    function sync() {
+      const known = report.genuine.filter((value, index) => report.correct[index] && value >= threshold).length;
+      const unknown = report.impostor.filter((value) => value >= threshold).length;
+      chart.setThreshold(threshold);
+      value.textContent = threshold.toFixed(3);
+      put(readout, 
+        h("span", {}, h("b", { class: "blue-text" }, percent(known / report.queries)), " des photos du troupeau sont correctement nommées"),
+        h("span", {}, h("b", { class: "orange-text" }, percent(unknown / report.queries)), " des vaches inconnues seraient acceptées à tort"));
+      use.textContent = `Utiliser ${threshold.toFixed(3)} comme threshold`;
+      use.hidden = model.threshold != null && Math.abs(model.threshold - threshold) < 0.0005;
+    }
+    put(panel, 
+      h("div", { class: "stat-row" },
+        stat("Rank-1", percent(report.rank1), null, HELP.rank1), stat("Rank-5", percent(report.rank5), null, HELP.rank5),
+        stat("mAP", percent(report.mAP), null, HELP.mAP),
+        stat("Photos vérifiées", report.queries, null, "Nombre de photos utilisées comme requêtes. Seules les vaches qui ont au moins deux photos peuvent être vérifiées.")),
+      h("p", { class: "caption" }, "Chaque photo du troupeau est comparée à toutes les autres. ",
+        h("b", { class: "blue-text" }, "Bleu"), " : son score pour sa propre vache. ",
+        h("b", { class: "orange-text" }, "Orange"), " : son meilleur score pour une autre vache — ce qu'obtiendrait une vache absente du troupeau.",
+        tip("Lecture de l'histogramme : l'axe horizontal est le score de similarité, la hauteur la part des photos à ce score.", h("br"), h("br"),
+          "Un bon modèle sépare nettement les deux bosses : le bleu à droite, l'orange à gauche. Le trait noir est le threshold : tout ce qui est à sa droite est accepté. ",
+          "Là où les couleurs se chevauchent, des erreurs sont inévitables : déplacer le threshold échange des vaches connues rejetées contre des inconnues acceptées.")),
+      chart,
+      h("label", { class: "field" }, h("span", { class: "field-label" }, "Threshold",
+        tip("Score minimum pour accepter la vache la plus proche. Déplacez-le pour voir, en direct, la part des photos bien nommées (bleu) et la part des vaches inconnues acceptées à tort (orange). Rien n'est modifié tant que vous ne cliquez pas « Utiliser … comme threshold »."), value), range),
+      readout,
+      h("div", { class: "row" }, use,
+        button(`Suggéré : ${report.threshold.toFixed(3)}`, () => { threshold = report.threshold; range.value = threshold; sync(); }, "plain small"),
+        tip("Le threshold suggéré est le plus bas qui laisse passer au plus 5 % des scores orange, c'est-à-dire au plus 5 % de fausses acceptations de vaches inconnues.")),
+      model.parent_id ? h("p", { class: "notice" }, "Ce modèle a été entraîné sur des photos de ce troupeau : ces chiffres sont optimistes. Les chiffres held-out ci-dessus sont l'estimation honnête.") : null,
+      report.queries < 30 ? h("p", { class: "notice" }, `Seulement ${report.queries} photos ont pu être vérifiées. Ajoutez plus de photos par vache pour des chiffres fiables.`) : null,
+    );
+    sync();
+  }
+
+  let shown;
+  const unsubscribe = store.subscribe(() => {
+    if (store.models === shown) return;
+    shown = store.models;
+    renderList();
+  });
+  Promise.all([api("/backbones").then(renderCatalog), refresh("models", "status")]).catch((error) => toast(error.message, "error"));
+  return unsubscribe;
+}

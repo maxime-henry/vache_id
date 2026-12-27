@@ -1,39 +1,17 @@
-# Python
 __pycache__/
 *.py[cod]
-*.pyo
-*.pyd
-.Python
 *.egg-info/
 dist/
 build/
-.eggs/
-
-# Virtual environments
-venv/
-env/
 .venv/
 
-# Data — do NOT commit raw images to GitHub
-data/raw/
-data/processed/
+# Herd photos, model weights and caches stay on this machine.
+data/
+*.pth
+*.pt
 
-# Model checkpoints — often too large for GitHub
-results/*.pth
-
-# Logs & plots are OK to commit, but optional
-# results/*.png  # Uncomment to also exclude plots
-
-# Jupyter
 .ipynb_checkpoints/
-*.ipynb
-
-# IDE
 .vscode/
 .idea/
-*.swp
-*.swo
-
-# OS
 .DS_Store
 Thumbs.db

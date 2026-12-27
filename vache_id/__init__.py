@@ -1,0 +1,1 @@
+"""Individual cow recognition."""
