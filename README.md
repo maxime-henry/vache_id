@@ -211,24 +211,24 @@ it opens directly as before.
 
 ## First run
 
-1. **Modèles → Ajouter** on DINOv2. The weights (about 88 MB) download once. DINOv2 already
-   separates coat patterns well without training. To compare, also add
-   [DINOv3 ViT-S/16](https://huggingface.co/timm/vit_small_patch16_dinov3.lvd1689m)
-   (about 86 MB), which uses weights pretrained on web images rather than satellite imagery.
-   The cow detector (Faster R-CNN MobileNetV3, about 74 MB) also downloads on first use.
-2. **Troupeau → Recenser le troupeau.** Film the herd with the phone (walk along the cows, each
-   seen whole, from the side and fairly close), then pick the clips (or photos). Every cow seen
-   is followed from frame to frame and saved with its best views, cropped to the cow: a cow the
-   model clearly recognizes gets the new views as extra photos, an unknown cow with at least two
-   good views becomes a cow **without number** (« Sans numéro #12 »), and uncertain or badly
+1. Open **Troupeau**. If no model is installed, choose **Installer DINOv2** right there. The
+   weights (about 88 MB) download once; DINOv2 separates coat patterns without training. The
+   cow detector (Faster R-CNN MobileNetV3, about 74 MB) also downloads on first use. You can
+   choose a different model in **Modèles**, or use **Ajouter une vache** to create a record and
+   add that cow's media manually without a recognition model.
+2. Under **Recenser le troupeau**, use **Choisir des vidéos ou des photos**. Film the herd with
+   the phone (walk along the cows, keeping them whole in frame, from the side and fairly close).
+   The model adds the best views to cows it clearly recognizes and creates a cow **without
+   number** (« Sans numéro #12 ») for an unknown cow with enough good views. Uncertain or badly
    seen cows are skipped. A cow seen in several clips is saved once. Clips are read over their
-   whole length, 60 frames at most. Then, under **À identifier**, type each cow's ear tag
-   number, like naming faces in iPhone Photos: a number that already exists merges the two
-   records. On a cow's page, **Fusionner avec…** merges duplicates and **Déplacer…** on a photo
-   moves it to the right cow (or to a new cow without number). Name or merge unnamed cows
-   before training: a cow recorded twice teaches the model to tell it apart from itself.
+   whole length, 60 frames at most. In the report, choose **Numéroter les nouvelles vaches** to
+   jump to **À identifier** and enter each ear tag number. If a number already exists, confirm
+   before merging the two records. On a cow's page, **Fusionner avec…** merges duplicates and
+   **Déplacer…** on a photo moves it to the right cow (or to a new cow without number). Name or
+   merge unnamed cows before training: a cow recorded twice teaches the model to tell it apart
+   from itself.
 
-   You can also **Importer un dossier** with one subfolder per cow. Folder names
+   On desktop, you can also **Importer un dossier** with one subfolder per cow. Folder names
    become cow names:
 
    ```text

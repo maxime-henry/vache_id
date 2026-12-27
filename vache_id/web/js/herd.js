@@ -53,43 +53,88 @@ export default function herdView(root, cowParam) {
 function listView(root) {
   const status = h("div");
   const report = h("div");
-  const pending = h("section", { class: "herd-section" });
+  const pending = h("section", { class: "herd-section", tabIndex: -1, hidden: true, "aria-labelledby": "herd-identify-heading" });
   const namedHead = h("div");
   const initial = h("div", { class: "card loading-card", role: "status" }, waiting("Chargement du troupeau…"));
   const grid = h("div", { class: "cow-grid" }, initial);
   const folder = filePicker({ multiple: true, directory: true, onFiles: importFolder });
   const films = filePicker({ multiple: true, onFiles: census });
-  const name = h("input", { placeholder: "Nom ou numéro de boucle", maxLength: 80 });
+  const name = h("input", { placeholder: "Nom ou numéro de boucle", "aria-label": "Nom ou numéro de boucle",
+    maxLength: 80, required: true, enterKeyHint: "done" });
+  const saveCow = h("button", { class: "button primary", type: "submit" }, "Créer la fiche");
   const create = h("form", {
     class: "inline-form", hidden: true,
-    onSubmit: async (event) => {
+    onSubmit: (event) => {
       event.preventDefault();
-      try {
+      if (saveCow.disabled) return;
+      busy(saveCow, async () => {
         const cow = await api("/cows", { method: "POST", body: { name: name.value } });
         location.hash = `#/herd/${cow.id}`;
-      } catch (error) {
-        toast(error.message, "error");
-      }
+      }, "Création…");
     },
-  }, name, h("button", { class: "button primary small", type: "submit" }, "Créer"));
-  const censusButton = button("Recenser le troupeau", () => films.click(), "primary",
-    { title: "Filmez ou photographiez les vaches : chacune est enregistrée, les nouvelles sans numéro." });
-  const newCow = button("Nouvelle vache", () => { create.hidden = !create.hidden; if (!create.hidden) name.focus(); }, "secondary");
+  }, name, saveCow);
+  const censusButton = button("Choisir des vidéos ou des photos", () => films.click());
+  const newCow = button("Ajouter une vache", () => {
+    create.hidden = !create.hidden;
+    newCow.setAttribute("aria-expanded", String(!create.hidden));
+    if (!create.hidden) name.focus();
+  }, "secondary", { "aria-expanded": "false" });
   // Mobile browsers (iOS Safari included) cannot pick a folder.
   const importButton = TOUCH ? null : button("Importer un dossier", () => folder.click(), "secondary",
     { title: "Un sous-dossier par vache : le nom du sous-dossier devient le nom de la vache." });
-  const header = hero("Troupeau", "", censusButton, newCow, importButton, folder, films);
-  const health = h("div");
-  root.append(header, create, status, report, health, pending, namedHead, grid);
+  const count = h("p", { class: "lead", hidden: true });
+  const header = hero("Troupeau", "");
+  header.firstChild.append(count);
+  const censusAction = h("div", { class: "herd-start-action" });
+  const setup = h("section", { class: "card herd-start", "aria-labelledby": "herd-start-title" },
+    h("h2", { id: "herd-start-title" }, "Recenser le troupeau"),
+    h("p", {}, "Filmez les vaches entières, de côté et d'assez près. Les nouvelles vaches repérées seront ajoutées sans numéro ; vous pourrez saisir leur numéro de boucle ensuite."),
+    censusAction);
+  const actions = h("div", { class: "row herd-actions" }, newCow, importButton, folder, films);
+  const health = h("div", { class: "herd-health" });
+  root.append(header, setup, actions, create, status, report, pending, health, namedHead, grid);
   dropTarget(root, census);
   // The latest herd check while this page is open: { running, stage, cows, error }.
   let checkup = null;
+  let loadingModels = true;
+  let modelError = null;
+  const defaultModel = () => store.models.find((model) => model.default) ?? store.models.at(-1);
 
-  const defaultModel = () => [store.status?.default_model, store.models.at(-1)?.id]
-    .map((id) => store.models.find((item) => item.id === id)).find(Boolean);
+  const install = button("Installer DINOv2", () => busy(install, async () => {
+    await api("/models", { method: "POST", body: { backbone: "dinov2" } });
+    await loadModels();
+    if (document.activeElement === document.body) censusButton.focus();
+  }, "Installation…"));
+
+  function renderSetup() {
+    if (loadingModels) return put(censusAction, h("p", { class: "caption", role: "status" }, waiting("Vérification du modèle…")));
+    if (modelError) return put(censusAction, h("p", { class: "notice error", role: "alert" }, `Impossible de vérifier les modèles : ${modelError}`),
+      button("Réessayer", loadModels, "secondary"));
+    if (!defaultModel()) return put(censusAction, h("p", { class: "caption" }, "Pour le premier recensement, installez le modèle recommandé (environ 88 Mo, une seule fois). Vous pouvez aussi ajouter une vache à la main sans modèle."),
+      install);
+    put(censusAction, censusButton, TOUCH ? null : h("p", { class: "caption" }, "Vous pouvez aussi déposer les fichiers sur cette page."));
+  }
+
+  async function loadModels() {
+    loadingModels = true;
+    modelError = null;
+    renderSetup();
+    try {
+      await refresh("models");
+    } catch (error) {
+      modelError = error.message;
+    } finally {
+      loadingModels = false;
+      renderSetup();
+    }
+  }
 
   async function checkHerd() {
-    await refresh("models", "status").catch(() => {});
+    try {
+      await refresh("models");
+    } catch (error) {
+      return toast(error.message, "error");
+    }
     const model = defaultModel();
     if (!model) return toast("Ajoutez d'abord un modèle (onglet Modèles) : c'est lui qui compare les photos.", "error");
     const form = new FormData();
@@ -198,9 +243,10 @@ function listView(root) {
   // clearly is or to a new cow without number. Mistakes are fixed afterwards by naming, merging or moving photos.
   async function census(files) {
     if (lastCensus && !lastCensus.done) return toast("Un recensement est déjà en cours.", "error");
-    await refresh("models", "status").catch(() => {});
+    if (loadingModels) return toast("Attendez la fin de la vérification du modèle.", "error");
+    if (modelError) return toast("Réessayez de vérifier les modèles avant de déposer des fichiers.", "error");
     const model = defaultModel();
-    if (!model) return toast("Ajoutez d'abord un modèle (onglet Modèles) : c'est lui qui reconnaît les vaches.", "error");
+    if (!model) return toast("Installez d'abord DINOv2 ou ajoutez un modèle dans l'onglet Modèles.", "error");
     const form = new FormData();
     for (const file of files) form.append("files", file);
     form.append("model_id", model.id);
@@ -223,9 +269,15 @@ function listView(root) {
     } catch (error) {
       run.error = error.message;
     } finally {
+      run.stage = { type: "refreshing" };
+      censusView?.stage();
+      try {
+        await refresh("cows");
+      } catch (error) {
+        toast(`Impossible d'actualiser le troupeau : ${error.message}`, "error");
+      }
       run.done = true;
       if (lastCensus === run) censusView?.update();
-      await refresh("cows", "status").catch(() => {});
     }
   }
 
@@ -241,6 +293,7 @@ function listView(root) {
     if (!run || run.done || !slots.stage) return;
     const event = run.stage;
     if (!event) return put(slots.stage, waiting(`Envoi de ${plural(run.files, "fichier", "fichiers")}…`));
+    if (event.type === "refreshing") return put(slots.stage, waiting("Mise à jour du troupeau…"));
     if (event.type !== "reading") {
       const label = event.type === "locating" ? "Détection des vaches sur les photos du troupeau" : "Indexation des photos du troupeau";
       return put(slots.stage, progress(event.done / Math.max(event.total, 1), `${label} · ${event.done} sur ${event.total}`));
@@ -264,20 +317,28 @@ function listView(root) {
     slots.stage = h("div", { class: "stage-line", role: "status" });
     put(report, h("section", { class: "card census" },
       h("div", { class: "card-head" },
-        h("h2", {}, run.done ? "Recensement terminé" : "Recensement en cours",
+        h("h2", {}, run.done ? (run.error ? "Recensement interrompu" : "Recensement terminé") : "Recensement en cours",
           tip("Chaque vache repérée est suivie d'une image à l'autre, puis comparée au troupeau avec le modèle « ", run.model.name,
-            " ». Reconnue (score au-dessus du threshold, avec la marge) : ses meilleures vues s'ajoutent à ses photos. Inconnue avec au moins deux bonnes vues : elle devient une nouvelle vache sans numéro. Incertaine ou mal vue : elle est ignorée.",
+            " ». Reconnue (score au-dessus du threshold, avec la marge) : ses meilleures vues s'ajoutent à ses photos. Une inconnue devient une vache sans numéro si elle est bien visible (au moins deux bonnes vues pour une vidéo qui fournit plusieurs images). Incertaine ou mal vue : elle est ignorée.",
             h("br"), h("br"), "Une même vache vue dans plusieurs fichiers n'est enregistrée qu'une fois. Une vidéo est lue sur toute sa longueur (60 images au plus).")),
         run.done ? button("Fermer", () => { lastCensus = null; view.update(); }, "plain small") : slots.stage),
-      run.error ? h("p", { class: "notice error" }, run.error) : null,
+      run.error ? h("p", { class: "notice error", role: "alert" }, run.error) : null,
       run.done && !run.error && !run.cows.length
-        ? h("p", {}, "Aucune vache repérée. Filmez les vaches entières, de côté et d'assez près : le détecteur reconnaît mal une vache vue de dessus ou coupée par le bord.")
-        : run.cows.length || run.done ? h("p", {}, `${parts.join(" · ")}.`) : h("p", { class: "caption" }, "Gardez cette page ouverte jusqu'à la fin : les vaches s'affichent au fur et à mesure."),
+        ? h("p", {}, run.unreadable.length === run.files
+          ? "Aucun fichier n'a pu être lu. Essayez avec une autre vidéo ou photo."
+          : "Aucune vache repérée. Essayez une vidéo où les vaches sont entières, de côté et d'assez près.")
+        : run.cows.length ? h("p", { role: run.done ? "status" : null }, `${parts.join(" · ")}.`)
+          : !run.done ? h("p", { class: "caption" }, "Gardez cette page ouverte jusqu'à la fin de l'analyse.") : null,
+      run.done && created.length && store.cows.some((cow) => cow.unnamed)
+        ? button("Numéroter les nouvelles vaches", () => {
+          pending.focus({ preventScroll: true });
+          pending.scrollIntoView({ block: "start" });
+        })
+        : null,
       run.unreadable.map((item) => h("p", { class: "caption" }, `${item.file} : ${item.message}`)),
       run.model.threshold == null && run.cows.length
         ? h("p", { class: "caption" }, `Le threshold du modèle « ${run.model.name} » n'est pas encore calibré (0.60 par défaut) : vérifiez les vaches reconnues, ou calibrez-le (Modèles → Évaluer sur le troupeau).`)
         : null,
-      created.length && run.done ? h("p", { class: "caption" }, "Donnez maintenant leur numéro aux nouvelles vaches, dans « À identifier » ci-dessous.") : null,
       run.cows.length ? h("div", { class: "census-cows" }, run.cows.map(censusCow)) : null));
     renderStage();
   }
@@ -297,17 +358,19 @@ function listView(root) {
   }
 
   function unnamedCard(cow) {
-    const input = h("input", { placeholder: "N° de boucle", maxLength: 80, enterKeyHint: "done", "aria-label": `Numéro de ${cow.name}` });
-    const save = h("button", { class: "button primary small", type: "submit" }, "OK");
+    const input = h("input", { placeholder: "N° de boucle", maxLength: 80, required: true, enterKeyHint: "done", "aria-label": `Numéro de ${cow.name}` });
+    const save = h("button", { class: "button primary small", type: "submit" }, "Valider");
     const form = h("form", {
       class: "name-form",
-      onSubmit: async (event) => {
+      onSubmit: (event) => {
         event.preventDefault();
-        if (!input.value.trim()) return input.focus();
-        const named = await busy(save, () => nameCow(cow, input.value));
-        if (!named) return;
-        toast(named.id === cow.id ? `${named.name} enregistrée.` : `Réunie avec ${named.name}.`);
-        await refresh("cows", "status").catch(() => {});
+        if (save.disabled) return;
+        busy(save, async () => {
+          const named = await nameCow(cow, input.value);
+          if (!named) return;
+          toast(named.id === cow.id ? `${named.name} enregistrée.` : `Réunie avec ${named.name}.`);
+          await refresh("cows");
+        });
       },
     }, input, save);
     return h("div", { class: "cow-card unnamed" },
@@ -322,32 +385,20 @@ function listView(root) {
     const photos = store.cows.reduce((sum, cow) => sum + cow.photos, 0);
     const unnamed = store.cows.filter((cow) => cow.unnamed);
     const named = store.cows.filter((cow) => !cow.unnamed);
-    header.querySelector(".lead")?.remove();
-    header.firstChild.append(h("p", { class: "lead" }, store.cows.length
-      ? `${plural(store.cows.length, "vache", "vaches")} · ${photos} photos. Filmez le troupeau et « Recenser » : chaque vache est enregistrée, vous ajoutez les numéros ensuite.`
-      : "Filmez le troupeau et « Recenser » : chaque vache est enregistrée, vous ajoutez les numéros ensuite.",
-      tip("Le troupeau est la « galerie » : chaque capture testée est comparée à toutes ces photos. Ajouter une photo améliore la reconnaissance immédiatement, sans ré-entraîner le modèle. Variez les angles, les jours et la lumière ; les doublons exacts sont ignorés.",
-        h("br"), h("br"), "Recenser : déposez une ou plusieurs vidéos (ou photos) du troupeau. Les vaches reconnues gagnent de nouvelles photos, les inconnues deviennent des vaches sans numéro, comme les visages dans Photos sur iPhone.")));
+    count.hidden = false;
+    count.textContent = store.cows.length
+      ? `${plural(store.cows.length, "vache", "vaches")} · ${plural(photos, "photo", "photos")}`
+      : "Votre troupeau est vide.";
     renderReport();
     renderHealth();
+    pending.hidden = !unnamed.length;
     put(pending, unnamed.length ? [
-      h("div", { class: "card-head" }, h("h2", {}, `À identifier · ${unnamed.length}`,
+      h("div", { class: "card-head" }, h("h2", { id: "herd-identify-heading" }, `À identifier · ${unnamed.length}`,
         tip("Ces vaches ont été trouvées par un recensement ou par un test, mais n'ont pas encore de numéro. Elles servent déjà à la reconnaissance. Avant d'entraîner un modèle, numérotez-les ou fusionnez les doublons : une vache enregistrée deux fois apprend au modèle à la distinguer d'elle-même."))),
-      h("p", { class: "caption" }, "Saisissez le numéro de boucle de chaque vache. S'il existe déjà, les deux fiches sont réunies."),
+      h("p", { class: "caption" }, "Saisissez le numéro de boucle de chaque vache. Si le numéro existe déjà, vous pourrez confirmer la fusion des fiches."),
       h("div", { class: "cow-grid" }, unnamed.map(unnamedCard)),
     ] : null);
     put(namedHead, unnamed.length && named.length ? h("div", { class: "card-head" }, h("h2", {}, `Identifiées · ${named.length}`)) : null);
-    if (!store.cows.length) {
-      put(grid, TOUCH
-        ? empty("Aucune vache",
-          "Filmez le troupeau en longeant les vaches, puis touchez Recenser le troupeau : chaque vache est enregistrée, vous ajouterez les numéros ensuite. Vous pouvez aussi créer une vache et ajouter ses photos.",
-          button("Recenser le troupeau", () => films.click()), button("Nouvelle vache", () => newCow.click(), "secondary"))
-        : empty("Aucune vache",
-          "Déposez ici une vidéo du troupeau pour le recenser : chaque vache est enregistrée, vous ajouterez les numéros ensuite. Ou importez un dossier contenant un sous-dossier par vache, par exemple troupeau/vache_12/profil.jpg.",
-          button("Recenser le troupeau", () => films.click()), button("Importer un dossier", () => folder.click(), "secondary"),
-          button("Nouvelle vache", () => newCow.click(), "secondary")));
-      return;
-    }
     put(grid, ...named.map((cow) => h("a", { class: "cow-card", href: `#/herd/${cow.id}` },
       cow.cover_id ? h("img", { src: photoUrl(cow.cover_id), alt: "", loading: "lazy", decoding: "async" }) : h("div", { class: "cover-empty" }, "Aucune photo"),
       h("div", { class: "cow-card-body" }, h("strong", {}, cow.name),
@@ -361,6 +412,7 @@ function listView(root) {
     render();
   });
   view.update();
+  loadModels();
   refresh("cows").catch((error) => toast(error.message, "error")).finally(() => initial.remove());
   return () => {
     unsubscribe();
@@ -500,8 +552,7 @@ function cowView(root, cowId) {
         ? "Ajoutez des photos ou de courtes vidéos depuis l'appareil photo ou la photothèque."
         : "Déposez des photos ou de courtes vidéos n'importe où sur cette page."} Les vidéos ajoutent environ une image par seconde (30 au maximum).`;
     if (!photos.length) {
-      put(grid, empty("Aucune photo", "Ajoutez plusieurs photos prises sous différents angles, à des jours et sous des éclairages différents.",
-        button("Ajouter des photos ou une vidéo", () => picker.click())));
+      put(grid, empty("Aucune photo", "Ajoutez plusieurs photos prises sous différents angles, à des jours et sous des éclairages différents."));
       return;
     }
     put(grid, ...photos.map((photo) => {
