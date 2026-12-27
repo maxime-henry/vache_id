@@ -355,7 +355,8 @@ switch ($Command) {
         $instance = Get-RunningInstance
         Confirm-Action "This replaces the server's herd, photos and models with $Root\data\library."
         $archive = Join-Path $env:TEMP 'vache-id-library.tgz'
-        & $Tar -czf $archive -C (Join-Path $Root 'data') --exclude 'library/tls' library
+        # The phone's model files (library/ondevice) are rebuilt on demand: no need to carry them around.
+        & $Tar -czf $archive -C (Join-Path $Root 'data') --exclude 'library/tls' --exclude 'library/ondevice' library
         if ($LASTEXITCODE) { throw 'Packing data\library failed.' }
         Write-Host "Sending $([math]::Round((Get-Item $archive).Length / 1MB)) MB ..."
         Send-File $instance.Ip $archive '/tmp/vache-id-library.tgz'
@@ -368,7 +369,7 @@ switch ($Command) {
         $instance = Get-RunningInstance
         Confirm-Action "This replaces $Root\data\library with the server's library (the current one is kept as a backup)."
         Invoke-Ssh $instance.Ip ("cd $Remote && sudo docker compose stop app && sudo tar -czf /tmp/vache-id-library.tgz " +
-            '-C data library && sudo chown ubuntu /tmp/vache-id-library.tgz; sudo docker compose start app')
+            '--exclude library/ondevice -C data library && sudo chown ubuntu /tmp/vache-id-library.tgz; sudo docker compose start app')
         $archive = Join-Path $env:TEMP 'vache-id-library.tgz'
         Receive-File $instance.Ip '/tmp/vache-id-library.tgz' $archive
         Invoke-Ssh $instance.Ip 'rm /tmp/vache-id-library.tgz'

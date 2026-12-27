@@ -50,8 +50,23 @@ Importing a whole folder needs a computer, since mobile browsers cannot pick fol
 
 #### Live camera (Direct)
 
-The **Direct** tab films continuously: the phone sends a frame to the computer as soon as
-the previous one is analyzed, and each cow's box, name and score update on the picture.
+The **Direct** tab films continuously, and each cow's box, name and score update on the
+picture. **Calcul** chooses where frames are analyzed:
+
+- **Téléphone** (default when the browser has WebGPU): detection, embeddings, tracking and
+  matching all run on the phone with [onnxruntime-web](https://onnxruntime.ai): the
+  detector on the CPU (WebAssembly, several threads), the ReID model on the graphics chip
+  (WebGPU, else the CPU). Nothing is sent while filming: the computer only hands over the
+  herd's embeddings and the models, exported to ONNX on first use (weights stored in
+  float16: about 40 MB for the detector, 45 MB for a ViT-S model) and kept in the phone's
+  cache. Results match the server's: same detector, scoring 100 region proposals instead
+  of 1,000, and embeddings within 0.0005 cosine of the computer's. If the phone cannot
+  (no WebAssembly, out of memory...), the page switches to the server on its own.
+- **Serveur**: the phone sends a frame to the computer as soon as the previous one is
+  analyzed, as before.
+
+The first on-device start needs the computer to reach the internet once: it downloads
+onnxruntime-web from npm (version pinned, checked against its SHA-512).
 Browsers only open the camera on HTTPS pages (or on the computer itself at 127.0.0.1), so
 start with `--https`:
 
@@ -62,7 +77,8 @@ uv run vache-id --host 0.0.0.0 --https
 Open the printed `https://` address in Safari. The certificate is self-signed (created once
 in `data\library\tls`), so Safari warns once: **Afficher les détails → visiter ce site web**.
 A home-screen app added from the `http://` address must be added again from the `https://` one.
-The rate depends on the computer: about 1 to 1.5 frames per second on a CPU, more on a GPU.
+On the server, the rate depends on the computer: about 1 to 1.5 frames per second on a CPU,
+more on a GPU. On the phone, it depends on the phone (about 3 frames per second on a recent PC).
 Each cow's embeddings are averaged over its good views, so keep a cow in frame for a few
 seconds for a stable answer. The name uses the model's saved threshold and a margin of 0.05;
 the screen stays awake while filming, and the camera stops when you leave the page.
@@ -208,6 +224,9 @@ Everything lives in the library folder (`data\library` by default, or `--data`):
 The embedding of a capture dropped on the Test page is computed in memory and never
 saved; the capture itself is kept only if you add it to the herd. Live camera frames are
 never saved either. `tls\cert.pem` and `tls\key.pem` hold the self-signed certificate used by `--https`.
+`ondevice\` holds what the phone downloads for on-device analysis (ONNX exports of the detector
+and of each model, and onnxruntime-web): rebuilt on demand, so it can be deleted and is not
+copied by `deploy\aws.ps1 push-data`.
 
 Fine-tuning uses batches of several cows with several photos each and a batch-hard
 triplet loss: each photo's least similar same-cow photo must be closer than its most

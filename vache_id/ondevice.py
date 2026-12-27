@@ -23,7 +23,7 @@ from vache_id.detection import PHONE_PROPOSALS, network
 from vache_id.networks import IMAGE_SIZE, IMAGENET_MEAN, IMAGENET_STD, ReIDNet, load_checkpoint
 
 # Bump when the exported graphs change: browsers then fetch the new files instead of their cached ones.
-FORMAT = 1
+FORMAT = 3
 RUNTIME_VERSION = "1.31.1"
 RUNTIME_URL = f"https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-{RUNTIME_VERSION}.tgz"
 RUNTIME_SHA512 = "5GeH+bWQ+HxM10z7erGlsWqryrwMbSvm/1tkIsKTT48g0fI19VXVVC435t4t7VsPdSQeS7NmuZPXrQ73k82URw=="
@@ -86,10 +86,26 @@ def export_reid(net: ReIDNet, path: Path) -> None:
         external_data=False, dynamic_shapes={"images": {0: torch.export.Dim("batch", min=1, max=MAX_BATCH)}}), path)
 
 
+def _blocks(height: int, width: int) -> torch.Tensor:
+    """Colored rectangles on gray: enough "objects" for every step of the detector to see some while tracing.
+
+    Traced on noise, the region proposal step finds nothing and the exported graph keeps that empty path.
+    """
+    generator = torch.Generator().manual_seed(0)
+    image = torch.full((3, height, width), 0.5)
+    for _ in range(40):
+        top = int(torch.randint(0, height - 40, (1,), generator=generator))
+        left = int(torch.randint(0, width - 40, (1,), generator=generator))
+        bottom = top + int(torch.randint(20, height // 2, (1,), generator=generator))
+        right = left + int(torch.randint(20, width // 2, (1,), generator=generator))
+        image[:, top:bottom, left:right] = torch.rand(3, 1, 1, generator=generator)
+    return image
+
+
 def export_detector(path: Path) -> None:
     # torch.export cannot follow the detector's data-dependent steps: it goes through the TorchScript exporter.
     net, _ = network(PHONE_PROPOSALS)
-    example = torch.rand(3, *TRACE_SIZE)
+    example = _blocks(*TRACE_SIZE)
     _save(lambda file: torch.onnx.export(
         net, ([example],), file, input_names=["image"], output_names=["boxes", "labels", "scores"], dynamo=False,
         opset_version=17, dynamic_axes={"image": {1: "height", 2: "width"}, "boxes": {0: "found"},

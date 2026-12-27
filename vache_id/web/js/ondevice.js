@@ -75,8 +75,9 @@ async function prune(current) {
 
 async function open(ort, url, provider, onProgress) {
   if (!sessions.has(url)) {
-    const create = (bytes, used) => ort.InferenceSession.create(bytes, { executionProviders: [used], graphOptimizationLevel: "all" })
-      .then((session) => ({ session, provider: used }));
+    const create = (bytes, used) => ort.InferenceSession.create(bytes, {
+      executionProviders: [used], graphOptimizationLevel: "all", logSeverityLevel: 3,
+    }).then((session) => ({ session, provider: used }));
     const pending = download(url, onProgress)
       .then((bytes) => create(bytes, provider).catch((error) => (provider === "wasm" ? Promise.reject(error) : create(bytes, "wasm"))));
     sessions.set(url, pending);
@@ -214,11 +215,72 @@ class Tracker {
   }
 }
 
+// PIL's bilinear filter for one axis (antialiased when shrinking): the resize the server's herd embeddings went through.
+// Canvas scaling filters differently, enough to move embeddings by a few hundredths.
+function resampling(inSize, outSize) {
+  const scale = inSize / outSize, spread = Math.max(scale, 1);
+  const taps = Math.ceil(spread) * 2 + 1;
+  const first = new Int32Array(outSize), count = new Int32Array(outSize), weights = new Float32Array(outSize * taps);
+  for (let i = 0; i < outSize; i += 1) {
+    const center = (i + 0.5) * scale;
+    const lo = Math.max(Math.trunc(center - spread + 0.5), 0), hi = Math.min(Math.trunc(center + spread + 0.5), inSize);
+    let total = 0;
+    for (let x = lo; x < hi; x += 1) {
+      const weight = Math.max(0, 1 - Math.abs((x - center + 0.5) / spread));
+      weights[i * taps + x - lo] = weight;
+      total += weight;
+    }
+    for (let k = 0; k < hi - lo; k += 1) weights[i * taps + k] /= total || 1;
+    first[i] = lo;
+    count[i] = hi - lo;
+  }
+  return { first, count, weights, taps };
+}
+
+const byte = (value) => Math.min(255, Math.max(0, Math.round(value)));
+
+// RGBA pixels (width × height) to `size` × `size`, written as three [0, 1] planes at `target[offset]`.
+function resize(pixels, width, height, size, target, offset) {
+  const across = resampling(width, size), down = resampling(height, size);
+  const rows = new Uint8Array(height * size * 3);
+  for (let y = 0; y < height; y += 1) {
+    for (let i = 0; i < size; i += 1) {
+      let r = 0, g = 0, b = 0;
+      for (let k = 0; k < across.count[i]; k += 1) {
+        const weight = across.weights[i * across.taps + k], p = (y * width + across.first[i] + k) * 4;
+        r += pixels[p] * weight;
+        g += pixels[p + 1] * weight;
+        b += pixels[p + 2] * weight;
+      }
+      const q = (y * size + i) * 3;
+      rows[q] = byte(r);
+      rows[q + 1] = byte(g);
+      rows[q + 2] = byte(b);
+    }
+  }
+  const plane = size * size;
+  for (let j = 0; j < size; j += 1) {
+    for (let i = 0; i < size; i += 1) {
+      let r = 0, g = 0, b = 0;
+      for (let k = 0; k < down.count[j]; k += 1) {
+        const weight = down.weights[j * down.taps + k], q = ((down.first[j] + k) * size + i) * 3;
+        r += rows[q] * weight;
+        g += rows[q + 1] * weight;
+        b += rows[q + 2] * weight;
+      }
+      const at = offset + j * size + i;
+      target[at] = byte(r) / 255;
+      target[at + plane] = byte(g) / 255;
+      target[at + 2 * plane] = byte(b) / 255;
+    }
+  }
+}
+
 const round = (value) => Math.round(value * 10000) / 10000;
 
 class Recognizer {
-  constructor({ ort, detector, embedder, gallery, provider }) {
-    Object.assign(this, { ort, detector, embedder, provider });
+  constructor({ ort, detector, embedder, gallery, hardware }) {
+    Object.assign(this, { ort, detector, embedder, hardware });
     this.rules = gallery.detector;
     this.tracking = gallery.tracking;
     this.size = gallery.model.image_size;
@@ -281,24 +343,19 @@ class Recognizer {
 
   // Crops come from the full-size camera image, like herd photos: sharper than the shrunk detector frame.
   async embed(video, boxes, scale) {
-    const size = this.size;
-    Object.assign(this.cropCanvas, { width: size, height: size * boxes.length });
+    const size = this.size, width = video.videoWidth, height = video.videoHeight;
+    Object.assign(this.cropCanvas, { width, height });
     const context = this.cropCanvas.getContext("2d", { willReadFrequently: true });
-    context.imageSmoothingQuality = "high";
-    boxes.forEach(([x1, y1, x2, y2], index) => {
-      context.drawImage(video, x1 / scale, y1 / scale, (x2 - x1) / scale, (y2 - y1) / scale, 0, index * size, size, size);
-    });
-    const { data } = context.getImageData(0, 0, size, size * boxes.length);
+    context.drawImage(video, 0, 0, width, height);
     const plane = size * size;
     const input = new Float32Array(3 * plane * boxes.length);
-    for (let crop = 0; crop < boxes.length; crop += 1) {
-      const base = crop * 3 * plane;
-      for (let i = 0, p = crop * plane * 4; i < plane; i += 1, p += 4) {
-        input[base + i] = data[p] / 255;
-        input[base + i + plane] = data[p + 1] / 255;
-        input[base + i + 2 * plane] = data[p + 2] / 255;
-      }
-    }
+    boxes.forEach(([x1, y1, x2, y2], index) => {
+      const left = Math.min(width - 1, Math.round(x1 / scale)), top = Math.min(height - 1, Math.round(y1 / scale));
+      const right = Math.max(left + 1, Math.min(width, Math.round(x2 / scale)));
+      const bottom = Math.max(top + 1, Math.min(height, Math.round(y2 / scale)));
+      const { data } = context.getImageData(left, top, right - left, bottom - top);
+      resize(data, right - left, bottom - top, size, input, index * 3 * plane);
+    });
     const output = await this.embedder.run({ images: new this.ort.Tensor("float32", input, [boxes.length, 3, size, size]) });
     const values = output.embeddings.data, dim = values.length / boxes.length;
     return boxes.map((_, index) => values.slice(index * dim, (index + 1) * dim));
@@ -342,13 +399,15 @@ export async function prepare(gallery, onStep) {
   const step = (label) => (fraction, loaded) => onStep(`${label} · ${megabytes(loaded)}`, fraction);
   const urls = [gallery.detector?.url, gallery.model.url].filter(Boolean);
   release(urls);
+  // The detector's proposal steps (NMS, RoiAlign) bounce between graphics chip and CPU: it runs faster on the CPU
+  // alone. The ReID transformer is all matrix products: the graphics chip runs it several times faster.
   const detector = gallery.detector
-    ? await open(ort, gallery.detector.url, provider, step("Téléchargement du détecteur (une seule fois)"))
+    ? await open(ort, gallery.detector.url, "wasm", step("Téléchargement du détecteur (une seule fois)"))
     : null;
   const embedder = await open(ort, gallery.model.url, provider, step("Téléchargement du modèle (une seule fois)"));
   prune(urls).catch(() => {});
   return new Recognizer({
     ort, gallery, detector: detector?.session, embedder: embedder.session,
-    provider: [detector, embedder].some((item) => item?.provider === "webgpu") ? "webgpu" : "wasm",
+    hardware: embedder.provider === "webgpu" ? "CPU + WebGPU" : "CPU",
   });
 }

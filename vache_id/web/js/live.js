@@ -81,7 +81,7 @@ export default function liveView(root, modelParam) {
         select),
       h("div", { class: "field" },
         h("span", { class: "field-label" }, "Calcul",
-          tip(`Sur ${HERE} : la détection, les embeddings, le suivi et la reconnaissance tournent ici même (WebGPU si disponible, sinon le CPU), sans rien envoyer pendant le direct. `,
+          tip(`Sur ${HERE} : la détection, les embeddings, le suivi et la reconnaissance tournent ici même (la détection sur le CPU, les embeddings sur WebGPU si disponible), sans rien envoyer pendant le direct. `,
             "Le serveur ne fournit que le modèle et les embeddings du troupeau ; le modèle (environ 40 à 90 Mo) est téléchargé une seule fois puis gardé en cache. ",
             "Sur le serveur : chaque image est envoyée à l'ordinateur, qui l'analyse. Si le calcul local échoue, le direct bascule tout seul sur le serveur.")),
         segmented([{ value: "device", label: TOUCH ? "Téléphone" : "Cet appareil" }, { value: "server", label: "Serveur" }],
@@ -123,7 +123,7 @@ export default function liveView(root, modelParam) {
   }
 
   function renderRate() {
-    const where = state.local ? `sur ${HERE} (${state.local.provider === "webgpu" ? "WebGPU" : "CPU"})` : "sur le serveur";
+    const where = state.local ? `sur ${HERE} (${state.local.hardware})` : "sur le serveur";
     rate.textContent = state.running && state.rate
       ? `${state.rate.toFixed(1)} ${state.rate < 2 ? "image" : "images"}/s · analyse ${state.elapsed} ms ${where}`
       : "";

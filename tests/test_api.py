@@ -1,3 +1,4 @@
+import base64
 import json
 import tempfile
 import time
@@ -7,6 +8,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import onnxruntime
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -179,6 +181,33 @@ class ApiTests(unittest.TestCase):
 
         self.assertEqual(self.client.delete(url.removesuffix("/frame")).status_code, 204)
         self.assertEqual(send(pair).status_code, 404)
+
+    def test_phone_gets_the_herd_and_a_model_that_embeds_like_the_server(self):
+        self.cow("Daisy", [1])
+        self.cow("Bella", [3])
+        model = self.model()
+
+        stream = events(self.client.post("/api/live/gallery", data={"model_id": model["id"]}))
+        self.assertEqual([event["type"] for event in stream], ["model", "indexing", "preparing", "gallery"])
+        gallery = stream[-1]
+        # Without the real detector the phone, like the server, takes the whole frame as one cow.
+        self.assertIsNone(gallery["detector"])
+        self.assertEqual(sorted(gallery["names"].values()), ["Bella", "Daisy"])
+        vectors = np.frombuffer(base64.b64decode(gallery["vectors"]), dtype="<f4").reshape(-1, gallery["dim"])
+        self.assertEqual(vectors.shape, (2, 512))
+
+        response = self.client.get(gallery["model"]["url"])
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("immutable", response.headers["cache-control"])
+        session = onnxruntime.InferenceSession(response.content)
+        pixels = [np.asarray(Image.open(BytesIO(photo(seed))).resize((224, 224), Image.Resampling.BILINEAR),
+                             dtype=np.float32).transpose(2, 0, 1) / 255 for seed in (1, 3)]
+        embeddings = session.run(None, {"images": np.stack(pixels)})[0]
+        rows = [gallery["cow_ids"].index(cow_id) for cow_id in sorted(gallery["cow_ids"])]
+        np.testing.assert_allclose((embeddings * vectors[rows]).sum(axis=1), [1, 1], atol=2e-3)
+
+        self.assertEqual(self.client.delete(f"/api/models/{model['id']}").status_code, 204)
+        self.assertEqual(list((self.root / "library" / "ondevice").glob(f"{model['id']}.*")), [])
 
     def test_dinov3_can_be_added_from_catalog_and_used_for_recognition(self):
         self.cow("Daisy", [1])
