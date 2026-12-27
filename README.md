@@ -137,7 +137,8 @@ about $3.60 a month more, billed even while the server is off) and uses its
 2. Sign in on [duckdns.org](https://www.duckdns.org) (with a GitHub or Google account, for
    example) and add a subdomain, for example `maferme`. The account's token is shown at the top
    of the page.
-3. Run `setup`. The first run creates `deploy\.env` (never committed) with a generated
+3. Wait for a successful **Release** workflow on `main`, then run `setup`. The first run creates
+   `deploy\.env` (never committed) with a generated
    password. Since no DuckDNS name is set yet, it then offers to reserve a fixed IP: answer no,
    fill in `DUCKDNS_DOMAIN=maferme` (the subdomain only) and `DUCKDNS_TOKEN=…` in `deploy\.env`,
    and run `setup` again. Then send the herd:
@@ -166,7 +167,7 @@ password and shows the same buttons; when the server is already on it goes strai
 It is an AWS Lambda function that may only start, stop and resize this server and read its
 state, and it stays within the Lambda free tier. Nothing else ever starts the server. From the
 computer, `start` does the same and `stop` switches it off right away. The other commands are
-`status` (state, instance type and address), `deploy` (send code changes, below), `boost`
+`status` (state, instance type and address), `deploy` (apply the latest GitHub release, below), `boost`
 (below), `dns` (above), `wake` (update the wake page, for example after changing the password or
 the instance types; run `deploy` after it if its address changed), `pull-data` (bring the
 server's herd back to `data\library`, the old one is kept as a backup), `logs`, `ssh` and
@@ -187,22 +188,24 @@ The prices shown on the pages are for the default types.
 
 ##### Code updates
 
-`deploy` sends the code and `deploy\.env`, then restarts the app. On every push to `main` that
-changes the app, GitHub Actions ([.github/workflows/image.yml](.github/workflows/image.yml))
-builds its image on a free arm64 runner and publishes it as
-`ghcr.io/maxime-henry/vache_id:sha-<commit>`. When the app files on the computer are committed
-and pushed, and that image is ready, the server just downloads it. Otherwise (uncommitted
-changes, commit not pushed, or build still running) `deploy` says why, and the server builds the
-image itself as before, which takes several minutes on the small server. Commits that change
-only other files, such as `deploy\`, reuse the image of the last app change.
+Only the [Release workflow](.github/workflows/image.yml) on `main` publishes production code. It
+builds an arm64 image on GitHub, then publishes its immutable digest and the matching Compose, Caddy,
+server maintenance and wake Lambda files as a [GitHub release](https://github.com/maxime-henry/vache_id/releases).
+EC2 pulls that release; it never builds an image or receives application files from your PC. The
+public release and GHCR image require no AWS or GitHub credentials in the workflow for deployment.
 
-GitHub usually creates the image's package as private, and the server cannot download it until it
-is public. In this repository, a public fork, the package is public from the first build (packages
-of public forks follow their visibility, which then cannot be changed). In a repository that is not
-a fork, open the
-[package settings](https://github.com/users/maxime-henry/packages/container/vache_id/settings)
-once, after the first build, and choose **Danger Zone → Change visibility → Public**. Until then,
-`deploy` builds on the server and repeats this hint.
+For an existing server, once the first Release run succeeds, start the server and run
+`powershell -ExecutionPolicy Bypass -File .\deploy\aws.ps1 deploy` once to install the boot updater.
+This preserves the EC2 instance, disk, herd, and Docker volumes. Later, waking the server applies
+the newest release; if the server is already on, run `deploy` to apply it without waiting for the
+next wake. `deploy` does not start a stopped instance. If a download fails, the running stack is left
+alone. If a new stack fails its startup checks, the updater restores the prior Compose stack without
+building. Use `sudo journalctl -u vache-id-release` on EC2 to see failures.
+
+`deploy` still copies your gitignored settings directly to the host; they are not in the release.
+`push-data` and `pull-data` remain explicit herd transfers. Run `wake` separately to update the
+Lambda from the published `wake.zip`. Do not mark unrelated GitHub releases as **Latest** on this
+repository: the updater uses the latest production release's assets.
 
 The app asks for a password whenever `VACHE_ID_PASSWORD` is set; without it (the default)
 it opens directly as before.
@@ -220,7 +223,9 @@ it opens directly as before.
    number** (« Sans numéro #12 ») for an unknown cow with enough good views. Uncertain or badly
    seen cows are skipped. A cow seen in several clips is saved once. Clips are read over their
    whole length, up to 3 frames per second (the sharpest of each slice) and 60 frames at most.
-   Move slowly in good light: 1080p at 30 fps is plenty (frames are reduced to 1280 px). In the
+   Move slowly in good light: cows are found on frames reduced to 1280 px, but each cow is cut
+   from the full-resolution frame (up to 1280 px per crop), so 4K clips give sharper herd photos
+   than 1080p ones, especially for cows far from the camera. In the
    report, choose **Numéroter les nouvelles vaches** to
    jump to **À identifier** and enter each ear tag number. If a number already exists, confirm
    before merging the two records. On a cow's page, **Fusionner avec…** merges duplicates and

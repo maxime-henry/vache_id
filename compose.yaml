@@ -1,10 +1,7 @@
-# Production stack used by deploy/aws.ps1. Settings come from .env (a copy of deploy/.env).
+# Production stack published by GitHub Actions. Host settings come from .env.
 services:
   app:
-    # Built by GitHub Actions (.github/workflows/image.yml): deploy/aws.ps1 sets the tag of the image built
-    # from the deployed code, or "local" when it has to build it here instead.
-    image: ghcr.io/maxime-henry/vache_id:${VACHE_ID_IMAGE_TAG:-latest}
-    build: .
+    image: ${VACHE_ID_IMAGE:?set by the GitHub release}
     restart: unless-stopped
     environment:
       VACHE_ID_PASSWORD: ${VACHE_ID_PASSWORD:?set VACHE_ID_PASSWORD in .env}
@@ -21,7 +18,7 @@ services:
     environment:
       VACHE_ID_DOMAIN: ${VACHE_ID_DOMAIN:?set VACHE_ID_DOMAIN in .env}
     volumes:
-      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${VACHE_ID_RELEASE_DIR:?set by the release updater}/deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - ./logs:/var/log/caddy
       - certificates:/data
 

@@ -36,7 +36,8 @@ from vache_id.detection import SERVER_PROPOSALS, Detection, Detector, animal_lab
 from vache_id.engine import Engine, Gallery, default_device
 from vache_id.evaluation import group_of, herd_health, herd_report, summary
 from vache_id.library import Library, LibraryError
-from vache_id.media import PHOTO_TYPES, VIDEO_TYPES, fingerprint, normalize, read_media
+from vache_id.media import (MAX_SIDE, PHOTO_TYPES, VIDEO_TYPES, fingerprint, normalize, read_media, read_originals,
+                            shrink)
 from vache_id.networks import BACKBONES, DROPOUT, EMBED_DIM, IMAGE_SIZE, ReIDNet, save_checkpoint
 from vache_id.ondevice import FORMAT, RUNTIME_FILES, RUNTIME_VERSION, OnDevice
 from vache_id.tls import self_signed
@@ -228,6 +229,16 @@ def _preview(image: Image.Image, size: int | None = IMAGE_SIZE, fit: int = FRAME
         return b64encode(buffer.getvalue()).decode("ascii")
 
 
+def cut(original: Image.Image, image: Image.Image, box: tuple[int, ...]) -> Image.Image:
+    """The cow boxed in `image` (a shrunk copy), cut from `original` at full resolution, at most MAX_SIDE wide."""
+    scale = original.width / image.width
+    x1, y1, x2, y2 = box
+    crop = original.crop((int(x1 * scale), int(y1 * scale),
+                          min(original.width, round(x2 * scale)), min(original.height, round(y2 * scale))))
+    crop.thumbnail((MAX_SIDE, MAX_SIDE))
+    return crop
+
+
 async def _read(upload: UploadFile, limit: int = MAX_UPLOAD_BYTES) -> bytes:
     contents = bytearray()
     while chunk := await upload.read(1024 * 1024):
@@ -308,17 +319,19 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
         return {**model, "default": library.preference("default_model") == model["id"],
                 "backbone_label": BACKBONES[model["backbone"]]["label"]}
 
-    def observe(image: Image.Image, model_id: str, tracker: Tracker, whole: bool = True) -> list[Sighting]:
+    def observe(image: Image.Image, model_id: str, tracker: Tracker, whole: bool = True,
+                original: Image.Image | None = None) -> list[Sighting]:
         """Box every cow, embed each crop and follow it in `tracker`.
 
         With no cow found, the whole image stands for one cow, unless `whole` is False: then nothing is returned.
+        Boxes are found on `image`; crops are cut from `original` (the same picture at full resolution) when given.
         """
         detections = engine.detect(image)
         if not detections and not whole:
             tracker.update([], np.empty((0, 0), dtype=np.float32))
             return []
         boxes = [item.box for item in detections] or [(0, 0, image.width, image.height)]
-        crops = [image.crop(box) for box in boxes]
+        crops = [image.crop(box) for box in boxes] if original is None else [cut(original, image, box) for box in boxes]
         vectors = engine.embed(model_id, crops)
         weak = [weakness(item, image.width, image.height) for item in detections] or [None]
         tracks = tracker.update(boxes, vectors, [flaw is None for flaw in weak])
@@ -604,10 +617,11 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                 tracker = Tracker(model["threshold"] or DEFAULT_TRACK_SIMILARITY)
                 excluded = np.zeros(len(gallery), dtype=bool)
                 count = 0
-                with closing(read_media(contents, suffix, RECOGNITION_FRAMES)) as frames:
-                    for seconds, image in frames:
+                with closing(read_originals(contents, suffix, RECOGNITION_FRAMES)) as frames:
+                    for seconds, original in frames:
                         count += 1
-                        sightings = observe(image, model_id, tracker)
+                        image = shrink(original)
+                        sightings = observe(image, model_id, tracker, original=original)
                         duplicate = gallery.fingerprints == fingerprint(image)
                         excluded |= duplicate
                         source = filename if suffix in PHOTO_TYPES else f"{filename} · {seconds:.0f}s"
@@ -710,15 +724,17 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                     views = Views()
                     count = 0
                     try:
-                        with closing(read_media(contents, suffix, CENSUS_FRAMES, spread=True,
-                                                per_second=CENSUS_PER_SECOND)) as frames:
-                            for seconds, image in frames:
+                        with closing(read_originals(contents, suffix, CENSUS_FRAMES, spread=True,
+                                                    per_second=CENSUS_PER_SECOND)) as frames:
+                            for seconds, original in frames:
                                 count += 1
+                                image = shrink(original)
                                 if count == 2:
                                     # Frames are evenly spaced: keep the tracker's patience at MAX_GAP seconds.
                                     tracker.max_gap = max(MAX_GAP, round(MAX_GAP / max(seconds, 1e-3)))
                                 source = filename if suffix in PHOTO_TYPES else f"{filename} · {seconds:.0f}s"
-                                for sighting in observe(image, model_id, tracker, whole=engine.detector is None):
+                                for sighting in observe(image, model_id, tracker, whole=engine.detector is None,
+                                                        original=original):
                                     keep(views, sighting, source)
                                 yield _line({"type": "reading", "file": filename, "number": number,
                                              "files": len(uploads), "frames": count, "cows": len(tracker.tracks)})

@@ -1,4 +1,5 @@
 from collections.abc import Iterator
+from contextlib import closing
 from hashlib import sha256
 from io import BytesIO
 from math import ceil, isfinite
@@ -24,10 +25,19 @@ def sharpness(frame: np.ndarray) -> float:
     return float(cv2.Laplacian(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), cv2.CV_32F).var())
 
 
-def normalize(image: Image.Image) -> Image.Image:
-    image = ImageOps.exif_transpose(image).convert("RGB")
+def upright(image: Image.Image) -> Image.Image:
+    return ImageOps.exif_transpose(image).convert("RGB")
+
+
+def shrink(image: Image.Image) -> Image.Image:
+    """A copy no larger than MAX_SIDE: what is detected, fingerprinted and stored as a whole herd photo."""
+    image = image.copy()
     image.thumbnail((MAX_SIDE, MAX_SIDE))
     return image
+
+
+def normalize(image: Image.Image) -> Image.Image:
+    return shrink(upright(image))
 
 
 def fingerprint(image: Image.Image) -> str:
@@ -41,10 +51,18 @@ def read_media(contents: bytes, suffix: str, max_frames: int, spread: bool = Fal
     `seconds` is where the slice starts, so frames are evenly spaced. With `spread`, a clip too long for
     `max_frames` slices gets longer slices so its end is read too.
     """
+    with closing(read_originals(contents, suffix, max_frames, spread, per_second)) as frames:
+        for seconds, original in frames:
+            yield seconds, shrink(original)
+
+
+def read_originals(contents: bytes, suffix: str, max_frames: int, spread: bool = False,
+                   per_second: float = 1.0) -> Iterator[tuple[float, Image.Image]]:
+    """Like read_media, but at full resolution (upright RGB): cows are cut from these so 4K clips give sharp crops."""
     suffix = suffix.lower()
     if suffix in PHOTO_TYPES:
         with Image.open(BytesIO(contents)) as source:
-            yield 0.0, normalize(source)
+            yield 0.0, upright(source)
         return
     if suffix not in VIDEO_TYPES:
         raise ValueError(f"Type de fichier non pris en charge : '{suffix or 'inconnu'}'.")
@@ -72,10 +90,10 @@ def read_media(contents: bytes, suffix: str, max_frames: int, spread: bool = Fal
                         best, best_score = frame, score
                 index += 1
                 if index % stride == 0:
-                    yield (index - stride) / fps, normalize(Image.fromarray(cv2.cvtColor(best, cv2.COLOR_BGR2RGB)))
+                    yield (index - stride) / fps, Image.fromarray(cv2.cvtColor(best, cv2.COLOR_BGR2RGB))
                     sampled += 1
                     best, best_score = None, -1.0
             if best is not None and sampled < max_frames:
-                yield (index - index % stride) / fps, normalize(Image.fromarray(cv2.cvtColor(best, cv2.COLOR_BGR2RGB)))
+                yield (index - index % stride) / fps, Image.fromarray(cv2.cvtColor(best, cv2.COLOR_BGR2RGB))
         finally:
             capture.release()

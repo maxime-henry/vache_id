@@ -226,6 +226,26 @@ class ApiTests(unittest.TestCase):
                                     files=[("files", ("notes.txt", b"hi", "text/plain"))])
         self.assertEqual(response.status_code, 415)
 
+    def test_census_cuts_cows_from_the_full_resolution_frame(self):
+        class LeftHalfDetector:
+            def detect(self, image: Image.Image) -> list[Detection]:
+                self.seen = image.size
+                return [Detection((0, 0, image.width // 2, image.height), 0.9)]
+
+        self.cow("Daisy", [1])
+        model = self.model()
+        detector = LeftHalfDetector()
+        self.client = TestClient(create_app(self.root / "library", pretrained=False, detector=detector))
+        big = png(np.random.default_rng(5).integers(0, 255, (1000, 2000, 3)))
+        stream = events(self.client.post("/api/census", data={"model_id": model["id"]},
+                                         files=[("files", ("big.png", big, "image/png"))]))
+        [cow] = [event for event in stream if event["type"] == "cow"]
+        # Found on the 1280-pixel copy, but cut from the 2000-pixel original.
+        self.assertEqual(detector.seen, (1280, 640))
+        [crop] = [item for item in self.client.get(f"/api/cows/{cow['cow_id']}/photos").json()
+                  if item["source"] == "big.png"]
+        self.assertEqual((crop["width"], crop["height"]), (1000, 1000))
+
     def test_a_tested_cow_can_join_the_herd_as_a_new_unnamed_cow(self):
         daisy = self.cow("Daisy", [1])
         model = self.model()

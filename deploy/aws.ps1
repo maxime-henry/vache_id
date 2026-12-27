@@ -9,8 +9,7 @@ start      Switches the server on as INSTANCE_TYPE (which ends boost mode) and w
 boost      Switches the server on in boost mode (BOOST_INSTANCE_TYPE, for training), restarting it if it is on.
 stop       Switches the server off (then only its disk, and its fixed IP if it has one, are billed).
 status     Server state, type and address.
-deploy     Sends the current code and deploy/.env, then restarts the app with the image GitHub Actions built from
-           this code (.github/workflows/image.yml), or else with one built on the server.
+deploy     Syncs host settings and applies the latest production release from GitHub. Never uploads local code.
 dns        Moves the server from its fixed IP to the DuckDNS name set in deploy/.env, then releases the fixed IP.
 wake       Creates or updates the wake page: a web page with a password that starts the server (AWS Lambda).
 push-data  Replaces the server's library with data/library from this PC.
@@ -42,9 +41,11 @@ $KnownHosts = Join-Path $env:USERPROFILE '.ssh\vache-id_known_hosts'
 $Tar = Join-Path $env:SystemRoot 'System32\tar.exe'
 $Name = 'vache-id'
 $Remote = '/opt/vache_id'
-# Built by .github/workflows/image.yml. A new package is private: it must be made public once, in its settings.
-$Image = 'ghcr.io/maxime-henry/vache_id'
-$ImageSettings = 'https://github.com/users/maxime-henry/packages/container/vache_id/settings'
+$ReleaseUrl = 'https://github.com/maxime-henry/vache_id/releases/latest/download'
+$Compose = "cd $Remote && compose() { if test -f current/compose.yaml; then " +
+    "sudo env VACHE_ID_RELEASE_DIR=`$(readlink -f current) docker compose -p vache_id --project-directory $Remote " +
+    '--env-file settings.env --env-file current/release.env -f current/compose.yaml "$@"; ' +
+    'else sudo docker compose "$@"; fi; }; '
 
 function New-Password {
     $alphabet = 'abcdefghjkmnpqrstuvwxyz23456789'.ToCharArray()
@@ -171,7 +172,7 @@ function Wait-App {
         } catch { }
         Start-Sleep 10
     }
-    Write-Warning "No answer from $Url yet: the first start builds the app and gets the certificate. Check with: .\deploy\aws.ps1 logs"
+    Write-Warning "No answer from $Url yet. Check container logs and journalctl -u vache-id-release on the server."
 }
 
 function Get-Architecture([string]$Type) {
@@ -347,78 +348,20 @@ function Move-ToDuckDns {
     Write-Host "Vache ID now answers at $Url (same password): add it to the iPhone's home screen again."
 }
 
-function Find-Image {
-    # The tag of an image GitHub Actions built from the app files of this working tree, if GHCR has it.
-    $paths = 'vache_id', 'Dockerfile', '.dockerignore', 'pyproject.toml', 'uv.lock', 'README.md'
-    if (git -C $Root status --porcelain --untracked-files=all -- $paths) {
-        Write-Host 'The app files have uncommitted changes: the server builds the image.'
-        return
-    }
-    $repository = $Image -replace '^ghcr\.io/'
-    try {
-        $token = (Invoke-RestMethod -TimeoutSec 20 "https://ghcr.io/token?scope=repository:${repository}:pull").token
-    } catch {
-        Write-Host "GHCR has no public image (a new package is private: make it public once at $ImageSettings): the server builds the image."
-        return
-    }
-    $headers = @{ Authorization = "Bearer $token"; Accept = 'application/vnd.oci.image.index.v1+json, ' +
-        'application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, ' +
-        'application/vnd.docker.distribution.manifest.v2+json' }
-    # Commits that change no app file (deploy/...) get no image: one with the same app files will do.
-    foreach ($commit in git -C $Root rev-list --max-count=30 HEAD) {
-        git -C $Root diff --quiet $commit HEAD -- $paths
-        if ($LASTEXITCODE) { continue }
-        try {
-            Invoke-WebRequest -Method Head -UseBasicParsing -TimeoutSec 20 -Headers $headers `
-                "https://ghcr.io/v2/$repository/manifests/sha-$commit" | Out-Null
-            return "sha-$commit"
-        } catch {
-            if ([int]$_.Exception.Response.StatusCode -ne 404) { Write-Host 'GHCR does not answer: the server builds the image.'; return }
-        }
-    }
-    if (git -C $Root branch -r --contains HEAD) {
-        Write-Host 'GitHub Actions has not built the image of this code yet (https://github.com/maxime-henry/vache_id/actions): the server builds it.'
-    } else {
-        Write-Host 'This commit is not pushed, so GitHub Actions has not built its image (git push, then wait a few minutes): the server builds it.'
-    }
-}
-
 function Publish-Code {
     if (-not $Settings.VACHE_ID_DOMAIN) { throw 'No address yet. Run: .\deploy\aws.ps1 setup' }
-    $instance = Get-RunningInstance
-    $tag = Find-Image
-    Wait-Ssh $instance.Ip
-    $files = git -C $Root ls-files --cached --others --exclude-standard | Where-Object { Test-Path (Join-Path $Root $_) }
-    $list = Join-Path $env:TEMP 'vache-id-files.txt'
-    $archive = Join-Path $env:TEMP 'vache-id-code.tgz'
-    [IO.File]::WriteAllLines($list, [string[]]$files)
-    & $Tar -czf $archive -C $Root -T $list
-    if ($LASTEXITCODE) { throw 'Packing the code failed.' }
-    Write-Host 'Sending the code ...'
-    Send-File $instance.Ip $archive '/tmp/vache-id-code.tgz'
-    Send-File $instance.Ip $EnvFile "$Remote/.env"
-    Remove-Item $list, $archive
-    # The DuckDNS name, if any, must give this server's address before Caddy asks for its certificate.
-    Invoke-Ssh $instance.Ip ("cd $Remote && chmod 600 .env " +
-        "&& printf '\nVACHE_ID_IMAGE_TAG=%s\n' $(if ($tag) { $tag } else { 'local' }) >> .env " +
-        '&& rm -rf vache_id deploy && tar -xzf /tmp/vache-id-code.tgz && rm /tmp/vache-id-code.tgz ' +
-        "&& echo '*/5 * * * * root sh $Remote/deploy/autostop.sh' | sudo tee /etc/cron.d/vache-id-autostop > /dev/null " +
-        "&& echo '@reboot root sh $Remote/deploy/duckdns.sh' | sudo tee /etc/cron.d/vache-id-duckdns > /dev/null " +
-        '&& { sh deploy/duckdns.sh 3 || true; }')
-    if ($tag) {
-        Write-Host "Downloading the image built by GitHub Actions ($tag) ..."
-        try {
-            Invoke-Ssh $instance.Ip "cd $Remote && sudo docker compose pull --quiet app && sudo docker image inspect ${Image}:$tag > /dev/null"
-        } catch {
-            Write-Warning ("Downloading ${Image}:$tag failed. A new GHCR package is private: make it public once at " +
-                "$ImageSettings (Danger Zone > Change visibility > Public). The server builds the image instead.")
-            Invoke-Ssh $instance.Ip "cd $Remote && sed -i 's/^VACHE_ID_IMAGE_TAG=.*/VACHE_ID_IMAGE_TAG=local/' .env"
-            $tag = $null
-        }
+    if ((Get-Instance).State -eq 'stopped') {
+        Write-Host 'Server is stopped. After the one-time migration, it applies GitHub releases at boot. No settings were copied.'
+        return
     }
-    Write-Host $(if ($tag) { 'Starting the app ...' } else { 'Building and starting the app (several minutes the first time) ...' })
-    Invoke-Ssh $instance.Ip ("cd $Remote && sudo docker compose up -d --remove-orphans $(if ($tag) { '--no-build' } else { '--build' }) " +
-        '&& sudo docker image prune -af > /dev/null && sudo docker compose restart caddy')
+    $instance = Get-RunningInstance
+    Wait-Ssh $instance.Ip
+    Invoke-Ssh $instance.Ip "cd $Remote && umask 077 && touch settings.env && chmod 600 settings.env"
+    Send-File $instance.Ip $EnvFile "$Remote/settings.env"
+    Write-Host 'Applying the latest GitHub release ...'
+    Invoke-Ssh $instance.Ip ('set -eu; installer=$(mktemp); trap ''rm -f "$installer"'' EXIT; ' +
+        "curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 60 $ReleaseUrl/release.sh " +
+        '--output "$installer"; sudo bash "$installer" install')
     Wait-App
 }
 
@@ -434,6 +377,8 @@ function Publish-Wake {
     $temp = Join-Path $env:TEMP 'vache-id-wake'
     New-Item -ItemType Directory -Force $temp | Out-Null
     try {
+        $zip = "$temp\wake.zip"
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri "$ReleaseUrl/wake.zip" -OutFile $zip -ErrorAction Stop
         $trust = '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
         $server = "arn:aws:ec2:${Region}:${account}:instance/$($instance.Id)"
         $policy = '{"Version":"2012-10-17","Statement":[' +
@@ -455,8 +400,6 @@ function Publish-Wake {
         }
         Invoke-Aws logs put-retention-policy --log-group-name $log --retention-in-days 7 | Out-Null
 
-        $zip = "$temp\wake.zip"
-        Compress-Archive -Force -ErrorAction Stop -Path (Join-Path $PSScriptRoot 'wake\lambda_function.py') -DestinationPath $zip
         $hash = -join ([Security.Cryptography.SHA256]::Create().ComputeHash(
                 [Text.Encoding]::UTF8.GetBytes($Settings.VACHE_ID_PASSWORD)) | ForEach-Object { $_.ToString('x2') })
         $environment = "Variables={INSTANCE_ID=$($instance.Id),APP_URL=$Url,PASSWORD_SHA256=$hash," +
@@ -496,6 +439,7 @@ function Publish-Wake {
 
 switch ($Command) {
     'setup' {
+        Invoke-WebRequest -UseBasicParsing -Method Head -TimeoutSec 30 -Uri "$ReleaseUrl/release.tgz" | Out-Null
         $duckdns = Test-DuckDns
         if (-not $duckdns) {
             Confirm-Action ("No DuckDNS name in ${EnvFile}: setup reserves a fixed IP, billed about `$3.60 a month even " +
@@ -556,15 +500,15 @@ switch ($Command) {
         Write-Host "Sending $([math]::Round((Get-Item $archive).Length / 1MB)) MB ..."
         Send-File $instance.Ip $archive '/tmp/vache-id-library.tgz'
         Remove-Item $archive
-        Invoke-Ssh $instance.Ip ("cd $Remote && sudo docker compose stop app && sudo rm -rf data/library " +
-            '&& sudo tar -xzf /tmp/vache-id-library.tgz -C data && rm /tmp/vache-id-library.tgz && sudo docker compose up -d app')
+        Invoke-Ssh $instance.Ip ($Compose + "compose stop app && sudo rm -rf data/library " +
+            '&& sudo tar -xzf /tmp/vache-id-library.tgz -C data && rm /tmp/vache-id-library.tgz && compose start app')
         Write-Host 'Library sent.'
     }
     'pull-data' {
         $instance = Get-RunningInstance
         Confirm-Action "This replaces $Root\data\library with the server's library (the current one is kept as a backup)."
-        Invoke-Ssh $instance.Ip ("cd $Remote && sudo docker compose stop app && sudo tar -czf /tmp/vache-id-library.tgz " +
-            '--exclude library/ondevice -C data library && sudo chown ubuntu /tmp/vache-id-library.tgz; sudo docker compose start app')
+        Invoke-Ssh $instance.Ip ($Compose + "compose stop app && sudo tar -czf /tmp/vache-id-library.tgz " +
+            '--exclude library/ondevice -C data library && sudo chown ubuntu /tmp/vache-id-library.tgz; compose start app')
         $archive = Join-Path $env:TEMP 'vache-id-library.tgz'
         Receive-File $instance.Ip '/tmp/vache-id-library.tgz' $archive
         Invoke-Ssh $instance.Ip 'rm /tmp/vache-id-library.tgz'
@@ -581,7 +525,7 @@ switch ($Command) {
     }
     'logs' {
         $instance = Get-RunningInstance
-        Invoke-Ssh $instance.Ip "cd $Remote && sudo docker compose logs --tail 60"
+        Invoke-Ssh $instance.Ip ($Compose + 'compose logs --tail 60')
     }
     'ssh' {
         $instance = Get-RunningInstance
