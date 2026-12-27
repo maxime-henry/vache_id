@@ -284,20 +284,11 @@ it opens directly as before.
    merge those cows before training: a cow recorded twice teaches the model to tell it apart
    from itself.
 
-   On desktop, you can also **Importer un dossier** with one subfolder per cow. A digits-only
-   folder name is the ear-tag number; a text name creates a record to number later:
-
-   ```text
-   my-herd/
-     012/  left.jpg  right.jpg  walk.mp4
-     047/  ...
-   ```
-
-   Clips add about one frame per second (up to 30 per clip), with a progress line while each
-   clip is read. Exact duplicate images are
-   skipped. Photos are re-encoded without metadata and stored in `data\library`. Each
-   photo keeps the box of its largest cow, so add captures where the cow is alone or
-   clearly the biggest.
+   On a cow's page, **Ajouter des photos ou une vidéo** adds media by hand. Clips add about one
+   frame per second (up to 30 per clip), with a progress line while each clip is read. Exact
+   duplicate images are skipped. Photos are re-encoded without metadata and stored in
+   `data\library`. Each photo keeps the box of its largest cow, so add captures where the cow
+   is alone or clearly the biggest.
 
    **Qualité du troupeau → Vérifier** then lists what may hold back each cow's recognition:
    fewer than 3 photos, views all from one clip, photos that look more like another cow

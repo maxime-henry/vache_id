@@ -1,6 +1,6 @@
 import {
-  MEDIA_PATTERN, TOUCH, api, busy, button, cowLabel, cowNumberInput, dropTarget, empty, field, filePicker, h, hero,
-  isCowNumber, keepAwake, localTools, ndjson, numberCow, photoUrl,
+  TOUCH, api, busy, button, cowLabel, cowNumberInput, dropTarget, empty, field, filePicker, h, hero,
+  keepAwake, localTools, ndjson, numberCow, photoUrl,
   progress, refresh, reveal, revealWhen, score, store, tip, toast, put, waiting } from "./core.js";
 import { activeMilkExclusions, cowProfileEditor, profileDate } from "./cow-profile.js";
 
@@ -67,7 +67,6 @@ export default function herdView(root, cowParam) {
 }
 
 function listView(root) {
-  const status = h("div");
   const report = h("div");
   const initial = h("div", { class: "card loading-card", role: "status" }, waiting("Chargement du troupeau…"));
   const rows = h("ul", { class: "herd-rows", role: "list", hidden: true });
@@ -90,7 +89,6 @@ function listView(root) {
     h("h2", { id: "herd-directory-title" }, "Registre du troupeau"),
     filterGroup,
     field("Rechercher une vache", search), found, initial, rows);
-  const folder = filePicker({ multiple: true, directory: true, onFiles: importFolder });
   const films = filePicker({ multiple: true, onFiles: census });
   const number = cowNumberInput({ "aria-label": "Numéro de boucle", required: true });
   const name = h("input", { placeholder: "Nom (facultatif)", "aria-label": "Nom (facultatif)", maxLength: 80 });
@@ -113,9 +111,6 @@ function listView(root) {
     newCow.setAttribute("aria-expanded", String(!create.hidden));
     if (!create.hidden) number.focus();
   }, "primary", { "aria-expanded": "false" });
-  // Mobile browsers (iOS Safari included) cannot pick a folder.
-  const importButton = TOUCH ? null : button("Importer un dossier", () => folder.click(), "secondary",
-    { title: "Un sous-dossier par vache, de préférence nommé avec son numéro de boucle." });
   const count = h("p", { class: "lead", hidden: true });
   const header = hero("Troupeau", "");
   header.firstChild.append(count);
@@ -129,9 +124,9 @@ function listView(root) {
     openCensus.setAttribute("aria-expanded", String(!setup.hidden));
     if (!setup.hidden) setup.focus();
   }, "secondary", { "aria-expanded": "false" });
-  const actions = h("div", { class: "row herd-actions" }, newCow, openCensus, importButton, folder, films);
+  const actions = h("div", { class: "row herd-actions" }, newCow, openCensus, films);
   const health = h("div", { class: "herd-health" });
-  root.append(header, actions, create, setup, status, report, directory, health);
+  root.append(header, actions, create, setup, report, directory, health);
   const navInner = document.querySelector(".nav-inner");
   const nav = navInner.closest(".nav");
   const dock = h("div", { class: "nav-cow-search", hidden: true });
@@ -307,48 +302,6 @@ function listView(root) {
                 h("img", { src: photoUrl(suspect.photo_id), alt: "Photo à vérifier", loading: "lazy", decoding: "async" }))) : null,
               closest ? h("span", { class: "caption" }, `La plus ressemblante : ${cowLabel(closest)} (${score(item.closest_score)})`) : null));
         })) : null));
-  }
-
-  async function importFolder(files) {
-    const groups = new Map();
-    for (const file of files) {
-      const parts = file.webkitRelativePath.split("/");
-      if (!MEDIA_PATTERN.test(file.name) || parts.length < 2) continue;
-      const cow = parts.at(-2);
-      if (!groups.has(cow)) groups.set(cow, []);
-      groups.get(cow).push(file);
-    }
-    if (!groups.size) return toast("Aucune photo ni vidéo trouvée dans ce dossier.", "error");
-    const total = [...groups.values()].reduce((sum, list) => sum + list.length, 0);
-    let done = 0;
-    const totals = { added: 0, duplicates: 0, failed: [] };
-    importButton.disabled = true;
-    try {
-      const existing = new Map(store.cows.filter((cow) => cow.number).map((cow) => [cow.number, cow]));
-      for (const [cowName, list] of groups) {
-        put(status, h("div", { class: "card" }, progress(done / total, `Import de ${cowName} · ${done} sur ${total} fichiers`)));
-        const tag = cowName.trim();
-        const cow = existing.get(tag) ?? await api("/cows", {
-          method: "POST", body: isCowNumber(tag) ? { number: tag } : { name: cowName },
-        });
-        if (cow.number) existing.set(cow.number, cow);
-        const result = await upload(cow.id, list, (count, detail) => {
-          put(status, h("div", { class: "card" }, progress((done + count) / total, `Import de ${cowName} · ${detail ?? `${done + count} sur ${total} fichiers`}`)));
-        });
-        done += list.length;
-        totals.added += result.added;
-        totals.duplicates += result.duplicates;
-        totals.failed.push(...result.failed);
-        await refresh("cows");
-      }
-      summarize(totals);
-    } catch (error) {
-      toast(error.message, "error");
-    } finally {
-      importButton.disabled = false;
-      put(status);
-      await refresh("cows", "status").catch(() => {});
-    }
   }
 
   // Film the herd (or photograph it): the server follows every cow and saves its best views, to the herd cow it

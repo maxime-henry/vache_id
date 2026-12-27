@@ -2,7 +2,7 @@ export const ACTIVE = ["queued", "running"];
 export const FALLBACK_THRESHOLD = 0.6;
 // Lead the best cow needs over the runner-up: on the herd, every wrong top answer led by 0.036 or less.
 export const DEFAULT_MARGIN = 0.05;
-// Phones and tablets: no drag and drop, no hover, no folder picker.
+// Phones and tablets: no drag and drop, no hover.
 export const TOUCH = matchMedia("(hover: none) and (pointer: coarse)").matches;
 // "image/*" matters on iPhone: Safari then hands over the original clips (re-encoded at full resolution) instead of
 // 360×480 copies, and photos as HEIC, which media() turns into JPEG.
@@ -441,13 +441,12 @@ export async function media(files) {
   return kept;
 }
 
-export function filePicker({ multiple = false, directory = false, onFiles }) {
-  const input = h("input", { type: "file", accept: directory ? null : MEDIA_ACCEPT, multiple, hidden: true });
-  if (directory) input.setAttribute("webkitdirectory", "");
+export function filePicker({ multiple = false, onFiles }) {
+  const input = h("input", { type: "file", accept: MEDIA_ACCEPT, multiple, hidden: true });
   input.addEventListener("change", async () => {
     const chosen = [...input.files];
     input.value = "";
-    const files = directory ? chosen : await media(chosen);
+    const files = await media(chosen);
     if (files.length) onFiles(files);
   });
   return input;
