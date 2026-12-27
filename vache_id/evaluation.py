@@ -5,6 +5,11 @@ import numpy as np
 TARGET_FALSE_ACCEPTS = 0.05
 # How sure the suggested threshold must be to name at most TARGET_FALSE_ACCEPTS of unknown cows.
 CONFIDENCE = 0.9
+# A photo whose mean similarity to the other photos of her cow falls this far below the cow's usual is shown for
+# checking; on real herds such photos were mostly another cow, a cut-off or a dark view.
+SUSPECT_DROP = 0.1
+# Below this many photos, "usual" means little.
+SUSPECT_PHOTOS = 4
 
 
 def group_of(photo: dict) -> str:
@@ -149,10 +154,35 @@ def herd_report(cow_ids: np.ndarray, vectors: np.ndarray, groups: np.ndarray,
             "training_photos": int((~queries).sum())}
 
 
-def herd_health(cow_ids: np.ndarray, vectors: np.ndarray, groups: np.ndarray) -> list[dict]:
-    """Per cow, what may hold its recognition back: few photos, views all from one clip, and photos that look more
-    like another cow than like the cow's own photos (each photo compared only with photos outside its group)."""
+def suspects(cow_ids: np.ndarray, vectors: np.ndarray, photo_ids: np.ndarray, cow) -> list[dict]:
+    """Photos that fit their cow far worse than her other photos do: another cow caught in a census track, a cut or
+    dark view. Frames of one clip count too: a mixed-up track hides precisely among them."""
+    rows = np.flatnonzero(cow_ids == cow)
+    if len(rows) < SUSPECT_PHOTOS:
+        return []
+    similarities = vectors[rows] @ vectors.T
+    own = similarities[:, rows]
+    fit = (own.sum(axis=1) - own.diagonal()) / (len(rows) - 1)
+    usual = float(np.median(fit))
+    result = []
+    for row, similarity, score in zip(rows, similarities, fit):
+        if usual - score < SUSPECT_DROP:
+            continue
+        others = np.where(cow_ids == cow, -np.inf, similarity)
+        closest = int(np.argmax(others)) if np.isfinite(others).any() else None
+        result.append({"photo_id": int(photo_ids[row]), "fit": round(float(score), 4), "usual": round(usual, 4),
+                       "closest": int(cow_ids[closest]) if closest is not None else None,
+                       "closest_score": round(float(others[closest]), 4) if closest is not None else None})
+    return sorted(result, key=lambda item: item["fit"])
+
+
+def herd_health(cow_ids: np.ndarray, vectors: np.ndarray, groups: np.ndarray,
+                photo_ids: np.ndarray | None = None) -> list[dict]:
+    """Per cow, what may hold its recognition back: few photos, views all from one clip, photos that look more
+    like another cow than like the cow's own photos (each photo compared only with photos outside its group), and
+    photos that fit the cow far worse than her others (see suspects)."""
     groups = np.asarray(groups)
+    photo_ids = np.arange(len(cow_ids)) if photo_ids is None else np.asarray(photo_ids)
     similarities = vectors @ vectors.T
     similarities[groups[:, None] == groups[None, :]] = -np.inf
     report = []
@@ -175,6 +205,7 @@ def herd_health(cow_ids: np.ndarray, vectors: np.ndarray, groups: np.ndarray) ->
             "cow_id": int(cow), "photos": len(rows), "clips": len(set(groups[rows].tolist())),
             "misses": sum(misses.values()), "confused_with": max(misses, key=misses.get) if misses else None,
             "closest": closest, "closest_score": round(closest_score, 4) if closest is not None else None,
+            "suspects": suspects(cow_ids, vectors, photo_ids, cow),
         })
     return report
 

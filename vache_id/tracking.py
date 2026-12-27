@@ -47,10 +47,10 @@ class Track:
 class Tracker:
     """Follow cows across sampled frames, so each cow's embeddings are averaged on their own.
 
-    A detection continues a track when it looks like the same cow, or overlaps the track's last box without
-    looking clearly different, and does not break with the track's frame-to-frame similarity (see JUMP); best
-    pairs first. When in doubt a new track starts: splitting one cow in two is harmless, merging two cows corrupts
-    both identities. Tracks unseen for more than `max_gap` frames end.
+    A detection continues a track when it looks like the same cow, or overlaps the track's box from the frame
+    just before without looking clearly different, and does not break with the track's frame-to-frame
+    similarity (see JUMP); best pairs first. When in doubt a new track starts: splitting one cow in two is
+    harmless, merging two cows corrupts both identities. Tracks unseen for more than `max_gap` frames end.
     """
 
     def __init__(self, similarity: float, max_gap: int = MAX_GAP):
@@ -68,7 +68,9 @@ class Tracker:
         for index, (box, vector) in enumerate(zip(boxes, vectors)):
             for track in live:
                 overlap, similarity = iou(box, track.box), float(track.embedding @ vector)
-                if ((similarity >= self.similarity or (overlap >= TRACK_IOU and similarity >= self.split))
+                # After a gap the camera may have moved on: the box no longer vouches for the cow.
+                near = overlap >= TRACK_IOU and self.frame - track.last_seen == 1
+                if ((similarity >= self.similarity or (near and similarity >= self.split))
                         and not track.jumps(vector, self.frame)):
                     pairs.append((overlap + similarity, index, track))
         assigned: dict[int, Track] = {}

@@ -216,7 +216,7 @@ function unit(vector) {
 
 class Track {
   constructor(id, box, lastSeen, dim) {
-    Object.assign(this, { id, box, lastSeen, frames: 0, goodFrames: 0 });
+    Object.assign(this, { id, box, lastSeen, frames: 0, goodFrames: 0, last: null, steps: [] });
     this.all = new Float64Array(dim);
     this.good = new Float64Array(dim);
   }
@@ -230,12 +230,22 @@ class Track {
       for (let i = 0; i < vector.length; i += 1) this.good[i] += vector[i];
     }
     this.embedding = unit(this.goodFrames ? this.good : this.all);
+    this.last = vector;
+  }
+
+  // Whether `vector`, seen at `frame`, breaks with this track's usual frame-to-frame similarity.
+  jumps(vector, frame, { jump, steadySteps }) {
+    if (frame - this.lastSeen !== 1 || this.steps.length < steadySteps) return false;
+    const sorted = [...this.steps].sort((a, b) => a - b), middle = sorted.length >> 1;
+    const median = sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+    return dot(this.last, vector) < median - jump;
   }
 }
 
 class Tracker {
-  constructor({ similarity, max_gap, iou: trackIou, split_margin }) {
+  constructor({ similarity, max_gap, iou: trackIou, split_margin, jump, steady_steps }) {
     Object.assign(this, { similarity, maxGap: max_gap, trackIou, split: similarity - split_margin, tracks: [], frame: -1 });
+    this.continuity = { jump, steadySteps: steady_steps };
   }
 
   update(boxes, vectors, good) {
@@ -245,7 +255,9 @@ class Tracker {
     boxes.forEach((box, index) => {
       for (const track of live) {
         const shared = iou(box, track.box), similarity = dot(track.embedding, vectors[index]);
-        if (similarity >= this.similarity || (shared >= this.trackIou && similarity >= this.split)) {
+        const near = shared >= this.trackIou && this.frame - track.lastSeen === 1;
+        if ((similarity >= this.similarity || (near && similarity >= this.split))
+            && !track.jumps(vectors[index], this.frame, this.continuity)) {
           pairs.push([shared + similarity, index, track]);
         }
       }
@@ -262,6 +274,8 @@ class Tracker {
       if (!track) {
         track = new Track(this.tracks.length + 1, box, this.frame, vectors[index].length);
         this.tracks.push(track);
+      } else if (this.frame - track.lastSeen === 1) {
+        track.steps.push(dot(track.last, vectors[index]));
       }
       track.box = box;
       track.lastSeen = this.frame;

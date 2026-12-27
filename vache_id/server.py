@@ -41,7 +41,7 @@ from vache_id.media import (MAX_SIDE, PHOTO_TYPES, VIDEO_TYPES, fingerprint, nor
 from vache_id.networks import BACKBONES, DROPOUT, EMBED_DIM, IMAGE_SIZE, ReIDNet, save_checkpoint
 from vache_id.ondevice import FORMAT, RUNTIME_FILES, RUNTIME_VERSION, OnDevice
 from vache_id.tls import self_signed
-from vache_id.tracking import MAX_GAP, SPLIT_MARGIN, TRACK_IOU, Track, Tracker
+from vache_id.tracking import JUMP, MAX_GAP, SPLIT_MARGIN, STEADY_STEPS, TRACK_IOU, Track, Tracker
 from vache_id.training import ACTIVE, Job, TrainingSettings, describe_split, prepare_split, run, steps_per_epoch
 
 logger = logging.getLogger(__name__)
@@ -548,7 +548,8 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                 gallery = yield from _index(engine, model_id)
                 photos = {photo["id"]: photo for photo in library.photos()}
                 cows = herd_health(gallery.cow_ids, gallery.vectors,
-                                   np.array([group_of(photos[int(photo)]) for photo in gallery.photo_ids]))
+                                   np.array([group_of(photos[int(photo)]) for photo in gallery.photo_ids]),
+                                   gallery.photo_ids)
                 for cow in cows:
                     # Photos where no cow was found stand whole for the cow: background included.
                     cow["not_found"] = sum(1 for photo in photos.values()
@@ -643,6 +644,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                                 "detected": detection is not None,
                                 "detection_score": detection.score if detection else None,
                                 "weakness": sighting.weakness,
+                                "flaw": sighting.flaw,
                                 "preview": _preview(sighting.crop),
                                 "embedding": _floats(vector),
                                 "clip_embedding": _floats(clip),
@@ -860,7 +862,8 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                     "model": {"url": f"/api/ondevice/models/{model_id}?v={FORMAT}", "image_size": IMAGE_SIZE},
                     "detector": finder,
                     "tracking": {"similarity": model["threshold"] or DEFAULT_TRACK_SIMILARITY, "max_gap": LIVE_MAX_GAP,
-                                 "iou": TRACK_IOU, "split_margin": SPLIT_MARGIN},
+                                 "iou": TRACK_IOU, "split_margin": SPLIT_MARGIN, "jump": JUMP,
+                                 "steady_steps": STEADY_STEPS},
                     "top_matches": TOP_MATCHES,
                     "names": {cow["id"]: cow["name"] for cow in library.cows()},
                     "photo_ids": gallery.photo_ids.tolist(),

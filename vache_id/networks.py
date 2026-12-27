@@ -1,7 +1,9 @@
+import random
 from pathlib import Path
 
 import timm
 import torch
+from PIL import Image
 from torch import nn
 from torch.nn import functional as F
 from torchvision import models, transforms
@@ -113,14 +115,35 @@ def eval_transform() -> transforms.Compose:
     ])
 
 
+class LowResolution:
+    """Shrink then enlarge back, sometimes: many herd views are small crops or phone videos the iPhone picker
+    re-encoded at 360×480, while a query may be sharp, or the other way round."""
+
+    def __init__(self, p: float = 0.3, smallest: int = 64):
+        self.p, self.smallest = p, smallest
+
+    def __call__(self, image: Image.Image) -> Image.Image:
+        if random.random() >= self.p:
+            return image
+        side = random.randint(self.smallest, max(self.smallest, min(image.size) - 1))
+        scale = side / min(image.size)
+        small = image.resize((max(1, round(image.width * scale)), max(1, round(image.height * scale))),
+                             Image.Resampling.BILINEAR)
+        return small.resize(image.size, Image.Resampling.BILINEAR)
+
+
 def train_transform() -> transforms.Compose:
     # Flips are left out on purpose: a mirrored coat pattern is a pattern the cow does not have.
+    # The rest pushes the network off what a clip shares besides the cow (framing, light, resolution, the headlock
+    # in front of her), since most cows are known from a single clip filmed in one light.
     return transforms.Compose([
         transforms.Resize((TRAIN_SIZE, TRAIN_SIZE)),
-        transforms.RandomCrop(IMAGE_SIZE),
+        transforms.RandomResizedCrop(IMAGE_SIZE, scale=(0.55, 1.0), ratio=(0.8, 1.25)),
         transforms.RandomRotation(8),
-        transforms.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.2, hue=0.03),
+        LowResolution(),
+        transforms.RandomApply([transforms.ColorJitter(brightness=0.4, contrast=0.4, saturation=0.3, hue=0.04)], p=0.8),
+        transforms.RandomGrayscale(p=0.1),
         transforms.ToTensor(),
         transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
-        transforms.RandomErasing(p=0.3, scale=(0.02, 0.12)),
+        transforms.RandomErasing(p=0.5, scale=(0.02, 0.2)),
     ])

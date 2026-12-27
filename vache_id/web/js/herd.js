@@ -9,6 +9,9 @@ const HEALTHY_PHOTOS = 3;
 // herd list currently shown, which the running census keeps up to date.
 let lastCensus = null;
 let censusView = null;
+// Photos the latest herd check found out of place in their cow (photo id → that check's suspect entry), marked on
+// the cow page where they can be moved or removed.
+const suspicious = new Map();
 
 const plural = (count, one, many) => `${count} ${count === 1 ? one : many}`;
 const isClip = (file) => /\.(mp4|mov|m4v|avi)$/i.test(file.name);
@@ -143,8 +146,11 @@ function listView(root) {
     renderHealth();
     try {
       for await (const event of ndjson("/herd/health", form)) {
-        if (event.type === "health") checkup.cows = event.cows;
-        else checkup.stage = event;
+        if (event.type === "health") {
+          checkup.cows = event.cows;
+          suspicious.clear();
+          for (const item of event.cows) for (const suspect of item.suspects ?? []) suspicious.set(suspect.photo_id, suspect);
+        } else checkup.stage = event;
         renderHealth();
       }
     } catch (error) {
@@ -159,6 +165,7 @@ function listView(root) {
   function advice(item) {
     const name = (id) => store.cows.find((cow) => cow.id === id)?.name ?? "une autre vache";
     return [
+      item.suspects?.length ? `${plural(item.suspects.length, "photo détonne", "photos détonnent")} parmi les siennes (encadrées en orange sur sa fiche) : autre vache prise par erreur pendant un recensement, vue coupée ou trop sombre ? Déplacez-${item.suspects.length === 1 ? "la" : "les"} ou retirez-${item.suspects.length === 1 ? "la" : "les"}.` : null,
       item.misses ? `${plural(item.misses, "photo ressemble", "photos ressemblent")} plus à ${name(item.confused_with)} qu'à ses autres photos : vérifiez ${item.misses === 1 ? "qu'elle est" : "qu'elles sont"} bien d'elle, sinon déplacez-${item.misses === 1 ? "la" : "les"}.` : null,
       item.photos < HEALTHY_PHOTOS ? `Seulement ${plural(item.photos, "photo", "photos")} : ajoutez-en, des deux côtés et de la tête.` : null,
       item.clips === 1 && item.photos > 1 ? "Toutes ses vues viennent d'une même vidéo : ajoutez des photos ou une vidéo d'un autre jour, sous une autre lumière." : null,
@@ -171,8 +178,9 @@ function listView(root) {
     const run = checkup;
     const head = h("div", { class: "card-head" },
       h("h2", {}, "Qualité du troupeau",
-        tip("Repère ce qui peut gêner la reconnaissance de chaque vache : trop peu de photos, des vues toutes tirées d'une même vidéo, des photos qui ressemblent plus à une autre vache qu'à elle-même, ou des photos où aucune vache n'a été repérée.",
-          h("br"), h("br"), "Chaque photo n'est comparée qu'aux photos des autres vidéos, comme le serait une capture d'un autre jour. Corriger ces points améliore la reconnaissance tout de suite, sans ré-entraîner le modèle.")),
+        tip("Repère ce qui peut gêner la reconnaissance de chaque vache : trop peu de photos, des vues toutes tirées d'une même vidéo, des photos qui ressemblent plus à une autre vache qu'à elle-même, des photos qui détonnent parmi les siennes, ou des photos où aucune vache n'a été repérée.",
+          h("br"), h("br"), "Chaque photo n'est comparée qu'aux photos des autres vidéos, comme le serait une capture d'un autre jour. Une photo détonne quand sa similarité moyenne avec les autres photos de la vache est inférieure d'au moins 0,1 à l'habituelle (médiane, vaches d'au moins 4 photos) : souvent une autre vache suivie par erreur pendant un recensement.",
+          h("br"), h("br"), "Corriger ces points améliore la reconnaissance tout de suite, sans ré-entraîner le modèle.")),
       run?.running ? null : button(run ? "Vérifier à nouveau" : "Vérifier", checkHerd, "secondary small"));
     if (!run) return put(health, h("section", { class: "card" }, head,
       h("p", { class: "caption" }, "Vérifiez si chaque vache a assez de photos, et des photos assez variées, pour être bien reconnue.")));
@@ -180,7 +188,8 @@ function listView(root) {
       ? progress(run.stage.done / Math.max(run.stage.total, 1), `${run.stage.type === "locating" ? "Détection des vaches sur les photos" : "Calcul des embeddings"} · ${run.stage.done} sur ${run.stage.total}`)
       : run.running ? waiting("Comparaison des photos…") : null;
     const flagged = (run.cows ?? []).map((item) => ({ item, lines: advice(item) })).filter(({ lines }) => lines.length)
-      .sort((a, b) => b.item.misses - a.item.misses || a.item.photos - b.item.photos);
+      .sort((a, b) => (b.item.suspects?.length ?? 0) + b.item.misses - (a.item.suspects?.length ?? 0) - a.item.misses
+        || a.item.photos - b.item.photos);
     const empty = store.cows.filter((cow) => !cow.photos);
     put(health, h("section", { class: "card" }, head, stage,
       run.error ? h("p", { class: "notice error" }, run.error) : null,
@@ -197,6 +206,8 @@ function listView(root) {
             cow?.cover_id ? h("img", { src: photoUrl(cow.cover_id), alt: "", loading: "lazy", decoding: "async" }) : h("span", { class: "census-thumb" }),
             h("div", {}, h("strong", {}, cow?.name ?? `Vache ${item.cow_id}`),
               h("ul", {}, lines.map((line) => h("li", {}, line))),
+              item.suspects?.length ? h("div", { class: "health-suspects" }, item.suspects.map((suspect) =>
+                h("img", { src: photoUrl(suspect.photo_id), alt: "Photo à vérifier", loading: "lazy", decoding: "async" }))) : null,
               closest ? h("span", { class: "caption" }, `La plus ressemblante : ${closest.name} (${score(item.closest_score)})`) : null));
         })) : null));
   }
@@ -556,10 +567,14 @@ function cowView(root, cowId) {
       return;
     }
     put(grid, ...photos.map((photo) => {
-      const tile = h("figure", { class: "photo" },
+      const suspect = suspicious.get(photo.id);
+      const near = suspect && store.cows.find((item) => item.id === suspect.closest);
+      const tile = h("figure", { class: suspect ? "photo suspect" : "photo" },
         h("a", { href: photoUrl(photo.id, false), target: "_blank", rel: "noopener" },
           h("img", { src: photoUrl(photo.id), alt: photo.source, loading: "lazy", decoding: "async" })),
-        h("figcaption", {}, photo.source));
+        h("figcaption", suspect ? {
+          title: `Détonne parmi ses photos : ${score(suspect.fit)} de similarité moyenne, contre ${score(suspect.usual)} d'habitude · ${photo.source}`,
+        } : {}, suspect ? `À vérifier${near ? ` · proche de ${near.name}` : ""}` : photo.source));
       const move = h("select", {
         class: "photo-move", title: "Déplacer vers une autre vache", "aria-label": "Déplacer vers une autre vache",
         onChange: () => { if (move.value) movePhoto(photo, tile, move.value); },

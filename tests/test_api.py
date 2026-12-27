@@ -194,8 +194,11 @@ class ApiTests(unittest.TestCase):
         self.enterContext(patch.object(census, "MARGIN", 0.001))
         self.client = TestClient(create_app(self.root / "library", pretrained=False, detector=TileDetector()))
         y, x = np.mgrid[0:96, 0:96]
+        # A textured stranger: a smooth gradient would be turned away as a blurry view.
+        spots = ((x // 6 + y // 6) % 2 * 200).astype(np.int64)
         tiles = {"daisy": np.array(Image.open(BytesIO(photo(1)))),
-                 "stranger": np.stack([x * 2, y * 2, 255 - x * 2], axis=-1).astype(np.uint8)}
+                 "stranger": np.stack([x * 2 + spots // 2, y * 2, 255 - x * 2 - spots // 2], axis=-1).clip(0, 255)
+                 .astype(np.uint8)}
 
         def png(*names: str) -> bytes:
             with BytesIO() as buffer:
@@ -504,6 +507,17 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual((health[3]["clips"], health[3]["misses"]), (1, 0))
         self.assertEqual((health[2]["closest"], health[2]["misses"]), (1, 0))
 
+    def test_herd_health_points_out_a_photo_that_fits_its_cow_far_worse_than_the_others(self):
+        # Five frames of Daisy's clip, one of them Bella caught by the census track.
+        unit = lambda angle: [np.cos(angle), np.sin(angle)]
+        vectors = np.array([unit(a) for a in (0.0, 0.05, 0.1, 0.15, 1.4)] + [unit(1.5)], dtype=np.float32)
+        cows = np.array([1, 1, 1, 1, 1, 2])
+        groups = np.array(["a.mov@d"] * 5 + ["#6"])
+        health = {item["cow_id"]: item for item in
+                  evaluation.herd_health(cows, vectors, groups, np.array([10, 11, 12, 13, 14, 15]))}
+        self.assertEqual([(item["photo_id"], item["closest"]) for item in health[1]["suspects"]], [(14, 2)])
+        self.assertEqual(health[2]["suspects"], [])
+
     def test_frames_of_one_clip_stay_on_the_same_side_of_the_training_split(self):
         photos = [{"id": index, "cow_id": cow, "source": f"{cow}.mov · {index}s" if index % 2 else f"{index}.jpg",
                    "created_at": "2026-12-27T10:00:00+00:00"} for cow in (1, 2, 3) for index in range(cow * 10, cow * 10 + 8)]
@@ -569,6 +583,31 @@ class TrackingTests(unittest.TestCase):
         tracker.update([(0, 0, 100, 100)], np.array([[0.6, 0.8]]), [False])
         self.assertEqual((len(track.vectors), track.good_frames), (2, 1))
         np.testing.assert_allclose(track.embedding, [1.0, 0.0])
+
+    def test_a_view_breaking_with_the_usual_frame_to_frame_similarity_is_another_cow(self):
+        # The camera pans along the barrier: the box covers the whole frame and the next cow looks fairly alike.
+        unit = lambda angle: [np.cos(angle), np.sin(angle)]
+        box = (0, 0, 100, 100)
+        tracker = Tracker(similarity=0.85)
+        first = tracker.update([box], np.array([unit(0.0)]))[0]
+        for angle in (0.05, 0.1, 0.4):  # steps of 0.999, then her own turn at 0.955: within 0.05 of the usual
+            self.assertIs(tracker.update([box], np.array([unit(angle)]))[0], first)
+        self.assertIsNot(tracker.update([box], np.array([unit(0.85)]))[0], first)  # 0.90 to her last view
+
+    def test_after_a_gap_an_overlapping_box_must_look_like_the_cow(self):
+        tracker = Tracker(similarity=0.85, max_gap=3)
+        first = tracker.update([(0, 0, 100, 100)], np.array([[1.0, 0.0]]))[0]
+        tracker.update([], np.zeros((0, 2)))
+        self.assertIsNot(tracker.update([(0, 0, 100, 100)], np.array([[0.8, 0.6]]))[0], first)
+
+    def test_dark_tiny_or_crowded_views_stay_out_of_the_herd(self):
+        sharp = Image.fromarray(np.random.default_rng(0).integers(0, 255, (200, 200, 3), dtype=np.uint8))
+        box = (0, 0, 200, 200)
+        self.assertIsNone(census.view_flaw(sharp, box, [box, (300, 0, 500, 200)]))
+        self.assertEqual(census.view_flaw(sharp.resize((80, 200)), box, [box]), "trop peu de pixels")
+        self.assertEqual(census.view_flaw(sharp, box, [box, (20, 0, 220, 200)]), "plusieurs vaches")
+        self.assertEqual(census.view_flaw(Image.fromarray(np.asarray(sharp) // 6), box, [box]), "trop sombre")
+        self.assertEqual(census.view_flaw(Image.new("RGB", (200, 200), "white"), box, [box]), "floue")
 
     def test_only_cows_pushed_into_a_corner_count_as_cut(self):
         self.assertTrue(is_cut((0, 600, 200, 1000), 600, 1000))

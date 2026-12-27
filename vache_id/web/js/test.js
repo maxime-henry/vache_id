@@ -602,6 +602,7 @@ export default function photoView(root, modelParam) {
       h("div", { class: "row between caption" }, h("span", {}, `Similarité ${score(best?.score)}`), h("span", {}, `Threshold ${state.threshold.toFixed(2)}`)),
       h("p", {}, reason),
       cow.weakness && visible ? h("p", { class: "caption" }, `Sur cette image, la vache est ${cow.weakness} : cette vue ne compte pas dans son identité.`) : null,
+      !cow.weakness && cow.flaw && visible ? h("p", { class: "caption" }, `Sur cette image, la vue est ${cow.flaw} : elle ne sera pas ajoutée au troupeau.`) : null,
       set && cow.good_frames ? h("p", { class: "caption" }, `${set} ${set === 1 ? "vue mise" : "vues mises"} de côté (vache coupée par le bord, trop petite ou mal détectée) : la décision repose sur ${cow.good_frames} ${cow.good_frames === 1 ? "bonne vue" : "bonnes vues"}.`) : null,
       set && !cow.good_frames ? h("p", { class: "caption" }, "Aucune bonne vue de cette vache (coupée par le bord, trop petite ou mal détectée) : la décision repose sur des vues médiocres, à confirmer.") : null,
       visible ? null : h("p", { class: "caption" }, "Cette vache n'apparaît pas sur l'image affichée : sa dernière décision connue est conservée."),
@@ -651,7 +652,7 @@ export default function photoView(root, modelParam) {
   function enrollForm(cow, suggested) {
     const run = state.run;
     if (!cow.views) {
-      return h("p", { class: "enroll hint" }, "Aucune bonne vue de cette vache (coupée par le bord, trop petite ou mal détectée) : rien à ajouter au troupeau depuis cette capture.");
+      return h("p", { class: "enroll hint" }, "Aucune bonne vue de cette vache (coupée par le bord, trop petite, mal détectée, sombre, floue ou mêlée à une autre vache) : rien à ajouter au troupeau depuis cette capture.");
     }
     const name = h("input", { placeholder: "N° de boucle (facultatif)", hidden: true });
     const choice = h("select", {

@@ -1,4 +1,4 @@
-:root {
+﻿:root {
   --text: #142724;
   --muted: #4b635d;
   --faint: #586e68;
@@ -392,6 +392,9 @@ input[type="range"]:focus-visible { outline: 2px solid var(--accent); }
 .health-cow img, .health-cow .census-thumb { flex: none; width: 56px; height: 56px; margin: 0; border-radius: 12px; object-fit: cover; }
 .health-cow strong { font-size: 16px; }
 .health-cow ul { margin: 2px 0 4px; padding-left: 18px; font-size: 14px; line-height: 1.4; }
+.health-suspects { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 6px; }
+.health-cow .health-suspects img { width: 44px; height: 44px; border-radius: 8px; outline: 2px solid var(--orange); }
+.photo.suspect img { outline: 3px solid var(--orange); outline-offset: -3px; }
 
 .photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 14px; }
 .cow-grid > :is(.empty, .loading-card), .photo-grid > :is(.empty, .loading-card) { grid-column: 1 / -1; }
