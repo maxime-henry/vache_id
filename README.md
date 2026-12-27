@@ -33,7 +33,7 @@ somewhere other than `data\library`.
 
 ### On an iPhone
 
-The interface adapts to phones: bottom tab bar, tap on **?** for help, and on the Test
+The interface adapts to phones: bottom tab bar, larger touch controls, tap on **?** for help, and on the Test
 page or a cow's page the picker offers the camera or the photo library (HEIC photos
 arrive as JPEG; videos as MOV). The computer still does all the work, so start it so the
 phone can reach it over the same Wi-Fi:
@@ -47,6 +47,9 @@ The terminal prints the address to open on the phone, for example
 Safari, **Share → Sur l'écran d'accueil** installs it as an app. There is no login:
 anyone on that network can use the app, so only do this on a network you trust.
 Importing a whole folder needs a computer, since mobile browsers cannot pick folders.
+The little cow marks active work (such as preparing the camera or analyzing a capture).
+It stays still if your device is set to reduce motion. Running Vache ID on your own
+computer, rather than opening the AWS-hosted app, incurs no Vache ID AWS compute charges.
 
 #### Live camera (Direct)
 
@@ -363,7 +366,9 @@ uv run python -m unittest discover -s tests
 The API lives in [vache_id/server.py](vache_id/server.py) and is documented at
 [http://127.0.0.1:8765/docs](http://127.0.0.1:8765/docs) while the app runs. The web
 interface in [vache_id/web](vache_id/web) is plain HTML, CSS and JavaScript modules with
-no build step.
+no build step. Only the tab dock blurs its backdrop; it uses an opaque surface if blur
+is unavailable. Pages render without an entrance animation, thumbnails decode
+asynchronously, and the illustrated model guide is rendered when opened.
 
 Vache ID started as a fork of the HSWT Grünschwaige Research Farm cow
 re-identification project.

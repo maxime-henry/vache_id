@@ -1,6 +1,6 @@
 import {
   DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, button, cowColor, date, decide, empty, h, hero, ndjson, photoUrl,
-  progress, put, refresh, score, segmented, store, tip, toast } from "./core.js";
+  progress, put, refresh, score, segmented, store, tip, toast, waiting } from "./core.js";
 import { keepGallery, keptGallery, prepare, release } from "./ondevice.js";
 
 // Frames are shrunk before upload: plenty for the detector, light on Wi-Fi.
@@ -51,12 +51,13 @@ export default function liveView(root, modelParam) {
   const hint = h("div", { class: "live-hint", role: "status" });
   const cover = h("div", { class: "live-cover" });
   const stage = h("div", { class: "live-stage idle" }, video, boxes, badge, hint, cover);
-  const toolbar = h("div", { class: "toolbar card" });
+  const toolbar = h("div", { class: "toolbar card live-toolbar" });
   const controls = h("div", { class: "row" });
   const rate = h("span", { class: "caption live-rate" });
   const footer = h("div", { class: "row between live-controls" }, controls, rate);
   const list = h("div", { class: "live-cows" });
-  const content = h("div", {});
+  const initial = h("div", { class: "card loading-card", role: "status" }, waiting("Chargement des modèles…"));
+  const content = h("div", {}, initial);
 
   root.append(hero("Direct", "Filmez le troupeau : chaque vache est repérée, suivie et reconnue en continu."), content);
 
@@ -80,7 +81,7 @@ export default function liveView(root, modelParam) {
       },
     }, store.models.map((item) => h("option", { value: item.id, selected: item.id === state.modelId }, item.name)));
     put(toolbar,
-      h("label", { class: "field grow" },
+      h("label", { class: "field grow live-model" },
         h("span", { class: "field-label" }, "Modèle",
           tip("Le réseau qui reconnaît les vaches. Le direct utilise son threshold enregistré (à régler sur la page Test ou Modèles) et une marge de ",
             DEFAULT_MARGIN.toFixed(2), " : une vache n'est nommée que si son score atteint le threshold et devance la deuxième d'au moins la marge. Changer de modèle remet le suivi à zéro."),
@@ -105,11 +106,16 @@ export default function liveView(root, modelParam) {
   }
 
   function renderControls() {
-    stage.classList.toggle("idle", !state.running);
+    stage.classList.toggle("idle", !state.stream);
     footer.hidden = !state.running;
     put(controls,
       button("Arrêter", stop, "secondary"),
-      button("Réinitialiser le suivi", reset, "plain"));
+      button("Réinitialiser le suivi", reset, "plain", { disabled: !state.stream }));
+    if (state.running && !state.stream) {
+      put(cover, h("div", { role: "status" }, waiting("Ouverture de la caméra…")));
+      renderRate();
+      return;
+    }
     put(cover,
       state.error ? h("p", { class: "live-error" }, state.error) : null,
       cameraIcon(),
@@ -241,6 +247,7 @@ export default function liveView(root, modelParam) {
 
   // Index the herd for the chosen model (once per model) and open a fresh tracking session on the server.
   async function openSession(generation) {
+    setBadge(waiting("Connexion au serveur…"));
     const form = new FormData();
     form.append("model_id", state.modelId);
     for await (const event of ndjson("/live", form)) {
@@ -257,7 +264,7 @@ export default function liveView(root, modelParam) {
       }
     }
     if (generation !== state.generation) return false;
-    renderBadge();
+    setBadge(waiting("Analyse des premières images…"));
     renderList();
     return true;
   }
@@ -278,7 +285,7 @@ export default function liveView(root, modelParam) {
         const text = event.type === "locating" ? "Détection sur les photos du troupeau" : "Indexation du troupeau";
         setBadge(progress(event.done / Math.max(event.total, 1), `${text} · ${event.done} sur ${event.total}`));
       } else if (event.type === "preparing") {
-        setBadge(`Préparation du modèle pour ${HERE}…`);
+        setBadge(waiting(`Préparation du modèle pour ${HERE}…`));
       } else if (event.type === "gallery") {
         gallery = event;
       }
@@ -291,6 +298,7 @@ export default function liveView(root, modelParam) {
   // Load the models on the phone (downloaded the first time only) with the herd from the server, or, when the server
   // is off or out of reach, with the herd kept on the phone the last time.
   async function openLocal(generation) {
+    setBadge(waiting("Chargement du troupeau…"));
     let gallery = null;
     state.kept = null;
     if (!store.offline) {
@@ -308,12 +316,12 @@ export default function liveView(root, modelParam) {
       state.kept = gallery.kept_at;
     }
     const local = await prepare(gallery, (label, fraction) => {
-      if (generation === state.generation) setBadge(fraction == null ? `${label}…` : progress(fraction, label));
+      if (generation === state.generation) setBadge(fraction == null ? waiting(`${label}…`) : progress(fraction, label));
     });
     if (generation !== state.generation) return false;
     state.local = local;
     state.gallery = { photos: local.photos };
-    renderBadge();
+    setBadge(waiting("Analyse des premières images…"));
     renderList();
     return true;
   }
@@ -399,7 +407,7 @@ export default function liveView(root, modelParam) {
         }
         failures += 1;
         if (failures > RETRIES) return fail(error.message);
-        setBadge(`Connexion instable · nouvel essai ${failures} sur ${RETRIES}`);
+        setBadge(waiting(`Connexion instable · nouvel essai ${failures} sur ${RETRIES}`));
         await sleep(800 * failures);
         continue;
       }
@@ -415,7 +423,6 @@ export default function liveView(root, modelParam) {
     state.rate = null;
     clearTracks();
     renderControls();
-    setBadge("Ouverture de la caméra…");
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
@@ -431,6 +438,7 @@ export default function liveView(root, modelParam) {
       const wakeLock = await navigator.wakeLock?.request("screen").catch(() => null);
       if (generation !== state.generation) return wakeLock?.release().catch(() => {});
       state.wakeLock = wakeLock;
+      renderControls();
       if (await connect(generation)) loop(generation);
     } catch (error) {
       if (generation === state.generation) fail(cameraError(error));
@@ -462,6 +470,7 @@ export default function liveView(root, modelParam) {
 
   // Keep the camera, but forget the cows followed so far (or switch to another model).
   async function reset() {
+    if (stage.classList.contains("idle")) return;
     const generation = ++state.generation;
     closeSession();
     clearTracks();
@@ -507,7 +516,8 @@ export default function liveView(root, modelParam) {
   }
 
   document.addEventListener("visibilitychange", onVisibility);
-  refresh("models", "status").then(render).catch((error) => toast(error.message, "error"));
+  refresh("models", "status").then(render).catch((error) => toast(error.message, "error"))
+    .finally(() => initial.remove());
   return () => {
     document.removeEventListener("visibilitychange", onVisibility);
     stop();

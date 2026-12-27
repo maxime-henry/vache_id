@@ -1,6 +1,6 @@
 import {
   MEDIA_PATTERN, TOUCH, api, busy, button, dropTarget, empty, filePicker, h, hero, nameCow, ndjson, photoUrl, progress,
-  refresh, score, store, tip, toast, put } from "./core.js";
+  refresh, score, store, tip, toast, put, waiting } from "./core.js";
 
 const UPLOAD_CHUNK = 8;
 // A cow with fewer photos is flagged by the herd check: one side, the other side and the head at least.
@@ -55,7 +55,8 @@ function listView(root) {
   const report = h("div");
   const pending = h("section", { class: "herd-section" });
   const namedHead = h("div");
-  const grid = h("div", { class: "cow-grid" });
+  const initial = h("div", { class: "card loading-card", role: "status" }, waiting("Chargement du troupeau…"));
+  const grid = h("div", { class: "cow-grid" }, initial);
   const folder = filePicker({ multiple: true, directory: true, onFiles: importFolder });
   const films = filePicker({ multiple: true, onFiles: census });
   const name = h("input", { placeholder: "Nom ou numéro de boucle", maxLength: 80 });
@@ -130,9 +131,9 @@ function listView(root) {
       run?.running ? null : button(run ? "Vérifier à nouveau" : "Vérifier", checkHerd, "secondary small"));
     if (!run) return put(health, h("section", { class: "card" }, head,
       h("p", { class: "caption" }, "Vérifiez si chaque vache a assez de photos, et des photos assez variées, pour être bien reconnue.")));
-    const stage = run.stage && !run.cows
+    const stage = run.running && run.stage && !run.cows
       ? progress(run.stage.done / Math.max(run.stage.total, 1), `${run.stage.type === "locating" ? "Détection des vaches sur les photos" : "Calcul des embeddings"} · ${run.stage.done} sur ${run.stage.total}`)
-      : run.running ? h("p", { class: "caption" }, "Comparaison des photos…") : null;
+      : run.running ? waiting("Comparaison des photos…") : null;
     const flagged = (run.cows ?? []).map((item) => ({ item, lines: advice(item) })).filter(({ lines }) => lines.length)
       .sort((a, b) => b.item.misses - a.item.misses || a.item.photos - b.item.photos);
     const empty = store.cows.filter((cow) => !cow.photos);
@@ -148,7 +149,7 @@ function listView(root) {
           const cow = store.cows.find((entry) => entry.id === item.cow_id);
           const closest = store.cows.find((entry) => entry.id === item.closest);
           return h("a", { class: "health-cow", href: `#/herd/${item.cow_id}` },
-            cow?.cover_id ? h("img", { src: photoUrl(cow.cover_id), alt: "", loading: "lazy" }) : h("span", { class: "census-thumb" }),
+            cow?.cover_id ? h("img", { src: photoUrl(cow.cover_id), alt: "", loading: "lazy", decoding: "async" }) : h("span", { class: "census-thumb" }),
             h("div", {}, h("strong", {}, cow?.name ?? `Vache ${item.cow_id}`),
               h("ul", {}, lines.map((line) => h("li", {}, line))),
               closest ? h("span", { class: "caption" }, `La plus ressemblante : ${closest.name} (${score(item.closest_score)})`) : null));
@@ -239,12 +240,12 @@ function listView(root) {
     const run = lastCensus;
     if (!run || run.done || !slots.stage) return;
     const event = run.stage;
-    if (!event) return put(slots.stage, h("span", { class: "live" }, h("i"), `Envoi de ${plural(run.files, "fichier", "fichiers")}…`));
+    if (!event) return put(slots.stage, waiting(`Envoi de ${plural(run.files, "fichier", "fichiers")}…`));
     if (event.type !== "reading") {
       const label = event.type === "locating" ? "Détection des vaches sur les photos du troupeau" : "Indexation des photos du troupeau";
       return put(slots.stage, progress(event.done / Math.max(event.total, 1), `${label} · ${event.done} sur ${event.total}`));
     }
-    put(slots.stage, h("span", { class: "live" }, h("i"),
+    put(slots.stage, waiting(
       `${run.files > 1 ? `Fichier ${event.number} sur ${event.files} · ` : ""}${plural(event.frames, "image analysée", "images analysées")} · ${plural(event.cows, "vache suivie", "vaches suivies")}`));
   }
 
@@ -260,7 +261,7 @@ function listView(root) {
       `${plural(known.length, "vache reconnue", "vaches reconnues")}${added ? ` (+${plural(added, "photo", "photos")})` : ""}`,
       skipped.length ? plural(skipped.length, "ignorée", "ignorées") : null,
     ].filter(Boolean);
-    slots.stage = h("div", { class: "stage-line" });
+    slots.stage = h("div", { class: "stage-line", role: "status" });
     put(report, h("section", { class: "card census" },
       h("div", { class: "card-head" },
         h("h2", {}, run.done ? "Recensement terminé" : "Recensement en cours",
@@ -311,7 +312,7 @@ function listView(root) {
     }, input, save);
     return h("div", { class: "cow-card unnamed" },
       h("a", { href: `#/herd/${cow.id}` },
-        cow.cover_id ? h("img", { src: photoUrl(cow.cover_id), alt: "", loading: "lazy" }) : h("div", { class: "cover-empty" }, "Aucune photo")),
+        cow.cover_id ? h("img", { src: photoUrl(cow.cover_id), alt: "", loading: "lazy", decoding: "async" }) : h("div", { class: "cover-empty" }, "Aucune photo")),
       h("div", { class: "cow-card-body" }, h("strong", {}, cow.name),
         h("span", { class: "muted" }, plural(cow.photos, "photo", "photos"))),
       form);
@@ -348,19 +349,19 @@ function listView(root) {
       return;
     }
     put(grid, ...named.map((cow) => h("a", { class: "cow-card", href: `#/herd/${cow.id}` },
-      cow.cover_id ? h("img", { src: photoUrl(cow.cover_id), alt: "", loading: "lazy" }) : h("div", { class: "cover-empty" }, "Aucune photo"),
+      cow.cover_id ? h("img", { src: photoUrl(cow.cover_id), alt: "", loading: "lazy", decoding: "async" }) : h("div", { class: "cover-empty" }, "Aucune photo"),
       h("div", { class: "cow-card-body" }, h("strong", {}, cow.name),
         h("span", { class: "muted" }, `${cow.photos} photo${cow.photos > 1 ? "s" : ""}`)))));
   }
 
-  let shown;
+  let shown = store.cows;
   const unsubscribe = store.subscribe(() => {
     if (store.cows === shown) return;
     shown = store.cows;
     render();
   });
   view.update();
-  refresh("cows").catch((error) => toast(error.message, "error"));
+  refresh("cows").catch((error) => toast(error.message, "error")).finally(() => initial.remove());
   return () => {
     unsubscribe();
     if (censusView === view) censusView = null;
@@ -372,7 +373,8 @@ function cowView(root, cowId) {
   let photos = [];
   const title = h("h1");
   const lead = h("p", { class: "lead" });
-  const grid = h("div", { class: "photo-grid" });
+  const initial = h("div", { class: "card loading-card", role: "status" }, waiting("Chargement des photos…"));
+  const grid = h("div", { class: "photo-grid" }, initial);
   const status = h("div");
   const picker = filePicker({ multiple: true, onFiles: add });
   const rename = button("Renommer", startRename, "secondary");
@@ -505,7 +507,7 @@ function cowView(root, cowId) {
     put(grid, ...photos.map((photo) => {
       const tile = h("figure", { class: "photo" },
         h("a", { href: photoUrl(photo.id, false), target: "_blank", rel: "noopener" },
-          h("img", { src: photoUrl(photo.id), alt: photo.source, loading: "lazy" })),
+          h("img", { src: photoUrl(photo.id), alt: photo.source, loading: "lazy", decoding: "async" })),
         h("figcaption", {}, photo.source));
       const move = h("select", {
         class: "photo-move", title: "Déplacer vers une autre vache", "aria-label": "Déplacer vers une autre vache",
@@ -528,5 +530,5 @@ function cowView(root, cowId) {
     }
   }
 
-  load();
+  load().finally(() => initial.remove());
 }

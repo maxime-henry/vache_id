@@ -19,7 +19,10 @@ function route() {
   put(view, page);
   cleanup = VIEWS[key](page, param ? decodeURIComponent(param) : undefined);
   for (const tab of document.querySelectorAll("[data-tab]")) {
-    tab.classList.toggle("active", tab.dataset.tab === key);
+    const current = tab.dataset.tab === key;
+    tab.classList.toggle("active", current);
+    if (current) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
   }
   window.scrollTo({ top: 0 });
 }

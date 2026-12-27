@@ -1,7 +1,7 @@
 import { histogram } from "./charts.js";
 import { howItWorks } from "./how.js";
 import {
-  api, busy, button, date, empty, h, hero, ndjson, percent, progress, refresh, store, tip, toast, put } from "./core.js";
+  api, busy, button, date, empty, h, hero, ndjson, percent, progress, refresh, store, tip, toast, put, waiting } from "./core.js";
 
 const HELP = {
   rank1: "Part des photos dont la vraie vache arrive en tête du classement des scores.",
@@ -16,9 +16,13 @@ const HELP = {
 const interval = (range) => (range ? `${percent(range[0])}–${percent(range[1])}` : null);
 
 export default function modelsView(root) {
-  const list = h("div", { class: "model-list" });
+  const initial = h("div", { class: "card loading-card", role: "status" }, waiting("Chargement des modèles…"));
+  const list = h("div", { class: "model-list" }, initial);
   const catalog = h("div", { class: "grid three" });
   const reports = new Map();
+  const guide = h("details", { class: "card model-guide", onToggle: () => {
+    if (guide.open && !guide.querySelector(".how")) guide.append(howItWorks());
+  } }, h("summary", {}, "Comment ça marche"));
   root.append(
     hero("Modèles", "Partez d'un réseau pré-entraîné, puis faites-en le fine-tuning sur votre troupeau. Chaque modèle garde son propre threshold et son propre index de photos."),
     list,
@@ -26,7 +30,7 @@ export default function modelsView(root) {
       tip("Pré-entraîné = déjà entraîné sur des millions d'images génériques. Il sait extraire des features visuelles utiles (formes, textures, motifs) sans rien connaître de vos vaches. Le fine-tuning l'adapte ensuite à votre troupeau.")),
     h("p", { class: "section-lead" }, "Les poids sont téléchargés une seule fois depuis Internet, puis tout tourne sur cet ordinateur."),
     catalog,
-    howItWorks(),
+    guide,
   );
 
   function renderCatalog(backbones) {
@@ -217,12 +221,13 @@ export default function modelsView(root) {
     sync();
   }
 
-  let shown;
+  let shown = store.models;
   const unsubscribe = store.subscribe(() => {
     if (store.models === shown) return;
     shown = store.models;
     renderList();
   });
-  Promise.all([api("/backbones").then(renderCatalog), refresh("models", "status")]).catch((error) => toast(error.message, "error"));
+  api("/backbones").then(renderCatalog).catch((error) => toast(error.message, "error"));
+  refresh("models", "status").catch((error) => toast(error.message, "error")).finally(() => initial.remove());
   return unsubscribe;
 }

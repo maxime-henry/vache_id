@@ -99,7 +99,7 @@ function backboneTable() {
     ["ResNet-50", "Supervisé : classification en 1 000 classes (recette torchvision V2)", "ImageNet-1k : 1,28 M d'images étiquetées", "25 M", "2 048"],
     ["ViT-B/16", "Supervisé avec forte régularisation (AugReg), puis fine-tuning ImageNet-1k", "ImageNet-21k : 14 M d'images, ~21 000 classes", "86 M", "768"],
   ];
-  return h("div", { class: "table-wrap" }, h("table", { class: "compare" },
+  return h("div", { class: "table-wrap" }, h("table", { class: "compare-table" },
     h("thead", {}, h("tr", {}, ["Backbone", "Pré-entraînement", "Données", "Paramètres", "Features"].map((label) => h("th", {}, label)))),
     h("tbody", {}, rows.map((row) => h("tr", {}, row.map((cell) => h("td", {}, cell)))))));
 }
@@ -117,7 +117,6 @@ const REFERENCES = [
 
 export function howItWorks() {
   return h("section", { class: "how" },
-    h("h2", { class: "section-title" }, "Comment ça marche"),
     h("p", { class: "section-lead" },
       "Vache ID ne classe pas les images dans une liste fixe de vaches : il apprend une ", term("métrique"), ". ",
       "Un réseau de neurones transforme chaque photo en un ", term("embedding"), " : un vecteur de 512 nombres, de norme 1. ",

@@ -1,7 +1,7 @@
 import { lineChart } from "./charts.js";
 import {
   ACTIVE, api, busy, button, empty, field, h, hero, percent, progress, refresh, segmented, slider, store,
-  tip, toast, watchJob, put } from "./core.js";
+  tip, toast, watchJob, put, waiting } from "./core.js";
 
 const SCOPES = [
   { value: "head", label: "Head uniquement", hint: "Le plus rapide. Le réseau pré-entraîné reste figé ; seule la projection finale (la « head ») apprend." },
@@ -27,8 +27,10 @@ export default function trainView(root) {
   // The pending split request (see renderSummary), and the latest one asked, so an older answer is ignored.
   let planTimer;
   let planned = 0;
-  const form = h("section", { class: "card form" });
-  const live = h("section", { class: "card live-run" });
+  const loadModels = h("div", { role: "status" }, waiting("Chargement des modèles…"));
+  const loadJobs = h("div", { role: "status" }, waiting("Chargement des entraînements…"));
+  const form = h("section", { class: "card form" }, loadModels);
+  const live = h("section", { class: "card live-run" }, loadJobs);
   const summary = h("p", { class: "summary" });
   const startButton = button("Lancer l'entraînement", start);
   root.append(
@@ -180,7 +182,7 @@ export default function trainView(root) {
       h("p", { class: "muted" }, job.phase,
         job.split ? ` · ${job.split.cows} vaches, ${job.split.train} photos d'entraînement et ${job.split.validation} held-out${job.split.unknown_cows ? `, ${job.split.unknown_cows} vaches inconnues (${job.split.unknown} photos)` : ""}` : ""),
       progress(job.steps ? job.step / job.steps : 0,
-        `Step ${job.step} sur ${job.steps || "…"} · ${Math.round(elapsed)} s écoulées${eta != null ? ` · environ ${Math.ceil(eta)} s restantes` : ""}`),
+        `Step ${job.step} sur ${job.steps || "…"} · ${Math.round(elapsed)} s écoulées${eta != null ? ` · environ ${Math.ceil(eta)} s restantes` : ""}`, running),
       job.error ? h("p", { class: "notice error" }, job.error) : null,
       job.stopped_early ? h("p", { class: "caption" }, `Early stopping après l'epoch ${job.epochs.length} sur ${job.settings.epochs} : plus de progrès sur les photos held-out depuis ${job.settings.patience} epoch${job.settings.patience > 1 ? "s" : ""}. La meilleure epoch est conservée.`) : null,
       regressed ? h("p", { class: "notice error" }, "Le fine-tuning n'a pas battu le modèle de départ sur les photos held-out. Gardez le modèle de départ, ou essayez Head uniquement, un learning rate plus bas ou moins d'epochs.") : null,
@@ -236,7 +238,7 @@ export default function trainView(root) {
     );
   }
 
-  let seen = {};
+  let seen = { models: store.models, cows: store.cows, job: store.job };
   const unsubscribe = store.subscribe(() => {
     if (store.models !== seen.models || store.cows !== seen.cows) {
       seen = { ...seen, models: store.models, cows: store.cows };
@@ -250,6 +252,7 @@ export default function trainView(root) {
   });
   Promise.all([refresh("models", "cows", "status"), api("/training")])
     .then(([, jobs]) => { if (jobs[0] && jobs[0].id !== store.job?.id) watchJob(jobs[0]); else { renderLive(); } })
-    .catch((error) => toast(error.message, "error"));
+    .catch((error) => toast(error.message, "error"))
+    .finally(() => { loadModels.remove(); loadJobs.remove(); });
   return unsubscribe;
 }

@@ -156,16 +156,18 @@ export function button(label, onClick, kind = "primary", extra = {}) {
 }
 
 export async function busy(element, task, label) {
-  const original = element.textContent;
+  const original = [...element.childNodes];
   element.disabled = true;
-  if (label) element.textContent = label;
+  element.setAttribute("aria-busy", "true");
+  put(element, waitingMark(), label ?? original);
   try {
     return await task();
   } catch (error) {
     toast(error.message, "error");
   } finally {
     element.disabled = false;
-    element.textContent = original;
+    element.removeAttribute("aria-busy");
+    put(element, original);
   }
 }
 
@@ -250,9 +252,17 @@ export function empty(title, text, ...actions) {
   return h("div", { class: "empty" }, h("h3", {}, title), h("p", {}, text), h("div", { class: "row" }, actions));
 }
 
-export function progress(value, label) {
+function waitingMark() {
+  return h("span", { class: "waiting-mark", "aria-hidden": "true" }, "\u{1F42E}");
+}
+
+export function waiting(label) {
+  return h("span", { class: "waiting" }, waitingMark(), h("span", {}, label));
+}
+
+export function progress(value, label, active = true) {
   return h("div", { class: "progress-block" },
-    label && h("div", { class: "progress-label" }, label),
+    label && h("div", { class: "progress-label" }, active ? waiting(label) : label),
     h("div", { class: "progress" }, h("span", { style: { width: `${Math.round(value * 100)}%` } })));
 }
 

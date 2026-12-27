@@ -1,7 +1,7 @@
 import { fingerprint, scatter } from "./charts.js";
 import {
   DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, busy, button, cowColor, decide as rule, dropTarget, empty, filePicker,
-  h, hero, nameCow, percent, progress, refresh, score, segmented, store, tip, toast, ndjson, photoUrl, put } from "./core.js";
+  h, hero, nameCow, percent, progress, refresh, score, segmented, store, tip, toast, ndjson, photoUrl, put, waiting } from "./core.js";
 
 const TOP_FEATURES = 20;
 
@@ -10,10 +10,11 @@ const sum = (values) => values.reduce((total, value) => total + value, 0);
 
 export default function testView(root, modelParam) {
   const state = { modelId: null, threshold: FALLBACK_THRESHOLD, margin: DEFAULT_MARGIN, run: null, timer: null, sorted: false, fingerprint: null };
-  const results = h("div", { class: "results" });
-  const toolbar = h("div", { class: "toolbar card" });
+  const initial = h("div", { class: "card loading-card", role: "status" }, waiting("Chargement des modèles…"));
+  const results = h("div", { class: "results" }, initial);
+  const toolbar = h("div", { class: "toolbar card", hidden: true });
   const picker = filePicker({ onFiles: ([file]) => start(file) });
-  const drop = h("label", { class: "dropzone" }, picker,
+  const drop = h("label", { class: "dropzone", hidden: true }, picker,
     h("strong", {}, TOUCH ? "Prendre ou choisir une photo ou une vidéo" : "Déposez une photo ou une vidéo"),
     h("span", {}, TOUCH
       ? "Appareil photo ou photothèque · chaque vache visible est repérée et reconnue séparément"
@@ -126,6 +127,7 @@ export default function testView(root, modelParam) {
           addStrangers(run);
         }
       }
+      if (!run.complete) throw new Error("La connexion a été coupée avant la fin de l’analyse.");
     } catch (error) {
       if (run !== state.run) return;
       run.error = error.message;
@@ -171,7 +173,7 @@ export default function testView(root, modelParam) {
     if (run.error) {
       return put(results, h("div", { class: "card notice error" }, h("strong", {}, "Impossible de traiter cette capture. "), run.error));
     }
-    slots.stage = h("div", { class: "stage-line" });
+    slots.stage = h("div", { class: "stage-line", role: "status" });
     if (!run.frames.length) {
       put(results, h("div", { class: "card loading-card" }, slots.stage));
       return renderStage();
@@ -284,7 +286,7 @@ export default function testView(root, modelParam) {
       const label = type === "locating" ? "Détection des vaches sur les photos du troupeau" : "Indexation des photos du troupeau pour ce modèle";
       put(slots.stage, progress(done / Math.max(total, 1), `${label} · ${done} sur ${total}`));
     } else if (!run.complete) {
-      put(slots.stage, h("span", { class: "live" }, h("i"), run.frames.length ? `Traitement · ${run.frames.length} images` : "Lecture de la capture"));
+      put(slots.stage, waiting(run.frames.length ? `Traitement · ${run.frames.length} images` : "Lecture de la capture…"));
     } else {
       put(slots.stage, h("span", { class: "muted" }, `${run.frames.length} ${run.frames.length === 1 ? "image" : "images"}`));
     }
@@ -419,7 +421,7 @@ export default function testView(root, modelParam) {
     }
     const frameScores = new Map(cow.frame_matches.map((match) => [match.cow_id, match.score]));
     put(slots.matches, ...cow.matches.map((match, rank) => h("a", { class: "match", href: `#/herd/${match.cow_id}` },
-      h("img", { src: photoUrl(match.photo_id), alt: "", loading: "lazy" }),
+      h("img", { src: photoUrl(match.photo_id), alt: "", loading: "lazy", decoding: "async" }),
       h("div", { class: "match-body" },
         h("div", { class: "row between" }, h("strong", {}, match.name), h("span", { class: "score" }, score(match.score))),
         h("div", { class: "bar" }, h("span", { style: { width: `${Math.max(0, match.score) * 100}%`, background: rank ? "var(--gray)" : "var(--blue)" } }), h("i", { class: "bar-threshold" })),
@@ -636,6 +638,7 @@ export default function testView(root, modelParam) {
     }
   }
 
-  refresh("models", "cows", "status").then(render).catch((error) => toast(error.message, "error"));
+  refresh("models", "cows", "status").then(render).catch((error) => toast(error.message, "error"))
+    .finally(() => initial.remove());
   return pause;
 }
