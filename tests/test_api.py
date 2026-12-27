@@ -21,6 +21,7 @@ from vache_id.detection import Detection, is_cut, weakness
 from vache_id.engine import Engine
 from vache_id.evaluation import group_of, herd_report, retrieval_report, suggest_threshold
 from vache_id.library import SCHEMA, Library
+from vache_id.media import read_media
 from vache_id.server import create_app
 from vache_id.tracking import Tracker
 from vache_id.training import split_photos
@@ -516,6 +517,21 @@ class EvaluationTests(unittest.TestCase):
         self.assertGreater(suggest_threshold(np.linspace(0, 0.8, 40)), 0.8)
         many = np.linspace(0, 0.99, 100)
         self.assertAlmostEqual(suggest_threshold(many), many[-2] + 1e-4)
+
+
+class MediaTests(unittest.TestCase):
+    def test_clips_keep_the_sharpest_frame_of_each_evenly_spaced_slice(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "blur.avi"
+            writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 8, (64, 64))
+            sharp = np.kron((np.indices((8, 8)).sum(axis=0) % 2) * 255, np.ones((8, 8)))
+            for index in range(16):
+                frame = sharp if index % 4 == 2 else np.full((64, 64), 128)
+                writer.write(cv2.cvtColor(frame.astype(np.uint8), cv2.COLOR_GRAY2BGR))
+            writer.release()
+            frames = list(read_media(path.read_bytes(), ".avi", 60, spread=True, per_second=2))
+        self.assertEqual([seconds for seconds, _ in frames], [0.0, 0.5, 1.0, 1.5])
+        self.assertTrue(all(np.asarray(image).std() > 100 for _, image in frames))
 
 
 class TrackingTests(unittest.TestCase):

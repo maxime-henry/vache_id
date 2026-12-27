@@ -233,7 +233,7 @@ export default function trainView(root) {
             h("td", {}, entry.epoch), h("td", {}, entry.loss.toFixed(4)), cells(entry)))))) : null,
       h("div", { class: "row" },
         running ? button("Annuler", (event) => busy(event.currentTarget, () => api(`/training/${job.id}/cancel`, { method: "POST" })), "secondary") : null,
-        job.model_id ? h("a", { class: "button primary", href: `#/test/${job.model_id}` }, "Tester le nouveau modèle") : null,
+        job.model_id ? h("a", { class: "button primary", href: `#/identify/${job.model_id}` }, "Tester le nouveau modèle") : null,
         job.model_id ? h("a", { class: "button secondary", href: "#/models" }, "Voir dans Modèles") : null),
     );
   }

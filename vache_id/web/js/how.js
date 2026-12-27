@@ -126,7 +126,7 @@ export function howItWorks() {
 
     card("1 · L'architecture de l'application", "Tout tourne en local : le navigateur dialogue avec un petit serveur Python.",
       flow([
-        ["Navigateur", "Pages Test, Troupeau, Modèles et Entraînement, en JavaScript sans build"],
+        ["Navigateur", "Pages Identifier, Troupeau, Modèles et Entraînement, en JavaScript sans build"],
         ["Serveur FastAPI", "Routes /api ; les opérations longues renvoient un flux NDJSON", "blue"],
         ["Engine PyTorch", "Charge les modèles (CPU ou GPU), cache LRU des 2 derniers utilisés", "blue"],
         ["Library", "SQLite (vaches, photos, modèles, embeddings en cache) + photos et poids .pth sur disque", "gray"],
@@ -222,7 +222,7 @@ export function howItWorks() {
         ),
         math("open-set accuracy = (vaches connues nommées correctement + vaches inconnues rejetées) / nombre total de requêtes"))),
 
-    card("5 · La prédiction", "Sur la page Test, pour une photo ou pour chaque frame échantillonnée d'une vidéo.",
+    card("5 · La prédiction", "Dans Identifier, pour une photo ou pour chaque frame échantillonnée d'une vidéo.",
       flow([
         ["Indexer le troupeau", "Embedding de chaque photo du troupeau, calculé une fois et mis en cache par modèle"],
         ["Repérer les vaches", "Faster R-CNN encadre chaque vache de la photo, ou d'environ une frame par seconde d'une vidéo (20 au plus)"],

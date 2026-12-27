@@ -1,11 +1,10 @@
 import { ACTIVE, TOUCH, h, refresh, store, watchJob, put } from "./core.js";
 import herdView from "./herd.js";
-import liveView from "./live.js";
+import identifyView from "./identify.js";
 import modelsView from "./models.js";
-import testView from "./test.js";
 import trainView from "./train.js";
 
-const VIEWS = { test: testView, live: liveView, herd: herdView, models: modelsView, train: trainView };
+const VIEWS = { identify: identifyView, herd: herdView, models: modelsView, train: trainView };
 const view = document.getElementById("view");
 const banner = h("div", { class: "offline-banner", role: "status", hidden: true });
 view.before(banner);
@@ -13,11 +12,11 @@ let cleanup;
 
 function route() {
   const [name, param] = location.hash.replace(/^#\/?/, "").split("/");
-  const key = name in VIEWS ? name : "test";
+  const key = Object.hasOwn(VIEWS, name) ? name : "identify";
   cleanup?.();
   const page = h("div", { class: "page" });
   put(view, page);
-  cleanup = VIEWS[key](page, param ? decodeURIComponent(param) : undefined);
+  cleanup = VIEWS[key](page, param ? decodeURIComponent(param) : undefined, name === "live" ? "live" : undefined);
   for (const tab of document.querySelectorAll("[data-tab]")) {
     const current = tab.dataset.tab === key;
     tab.classList.toggle("active", current);
@@ -42,7 +41,7 @@ function renderStatus() {
 function renderOffline() {
   banner.hidden = !store.offline;
   if (store.offline) {
-    put(banner, h("span", {}, `Serveur éteint ou hors de portée. Le Direct reconnaît quand même les vaches sur ${TOUCH ? "ce téléphone" : "cet appareil"}, avec le troupeau enregistré. `),
+    put(banner, h("span", {}, `Serveur éteint ou hors de portée. Dans Identifier, le mode En direct peut toujours reconnaître les vaches sur ${TOUCH ? "ce téléphone" : "cet appareil"} avec le troupeau enregistré. `),
       h("a", { href: "/offline" }, "Démarrer le serveur"));
   }
 }
@@ -54,7 +53,7 @@ route();
 refresh("status").then(() => { if (store.status.training) watchJob(store.status.training); }).catch(() => {});
 
 // Shows the offline page (with its start button) instead of the browser's error when the server is off, and keeps
-// the app itself, the herd lists and the on-device runtime so that the Direct tab works without the server.
+// the app itself, the herd lists and the on-device runtime so that live identification works without the server.
 navigator.serviceWorker?.register("/sw.js").catch(() => {});
 
 // The server switches itself off after 30 idle minutes. Back from a long break, a server that no longer

@@ -5,12 +5,10 @@ your computer in a browser-based workspace (interface in French; statistics and 
 learning terms such as threshold, epoch, learning rate, Rank-1 or mAP stay in English).
 Every setting and metric has a **?** badge that explains it on hover (or tap on a phone). You can:
 
-- **Test** a photo or clip and watch every step of the decision: each cow is boxed and,
-  in a clip, followed from frame to frame, then recognized on its own. For the selected
-  cow you see how each frame scores against every cow, the closest herd photo side by
-  side, the fingerprint comparison behind the score, and an embedding map of the herd.
-- **Direct** (live): film with the phone (or a webcam) and see every cow boxed and named
-  continuously, each one followed from frame to frame.
+- **Identifier** (identify): use **Photo ou vidéo** to analyze a photo or clip and see the
+  decision, closest herd photos, fingerprint comparison and embedding map for each cow.
+  Or use **En direct** to film with a phone or webcam and see each cow boxed and named
+  continuously. **Prendre une photo** freezes a frame and opens its detailed analysis.
 - **Troupeau** (herd): build a library of cows from photos, clips or whole folders. These photos
   are what new captures are matched against, so confirming an identity teaches the
   system immediately, without retraining.
@@ -33,7 +31,7 @@ somewhere other than `data\library`.
 
 ### On an iPhone
 
-The interface adapts to phones: bottom tab bar, larger touch controls, tap on **?** for help, and on the Test
+The interface adapts to phones: bottom tab bar, larger touch controls, tap on **?** for help, and on the Identifier
 page or a cow's page the picker offers the camera or the photo library (HEIC photos
 arrive as JPEG; videos as MOV). The computer still does all the work, so start it so the
 phone can reach it over the same Wi-Fi:
@@ -51,9 +49,9 @@ The little cow marks active work (such as preparing the camera or analyzing a ca
 It stays still if your device is set to reduce motion. Running Vache ID on your own
 computer, rather than opening the AWS-hosted app, incurs no Vache ID AWS compute charges.
 
-#### Live camera (Direct)
+#### Live camera (Identifier → En direct)
 
-The **Direct** tab films continuously, and each cow's box, name and score update on the
+**En direct** films continuously, and each cow's box, name and score update on the
 picture. **Calcul** chooses where frames are analyzed:
 
 - **Téléphone** (default when the browser has WebGPU): detection, embeddings, tracking and
@@ -71,8 +69,8 @@ picture. **Calcul** chooses where frames are analyzed:
 Once **Téléphone** has run with the server on, the phone keeps the app, the models and the
 herd it received: when the server is off or out of reach (at the barn, or switched off to
 save money), the app still opens, says so in an orange banner with a **Démarrer le serveur**
-link, and **Direct** recognizes the cows with the herd as it was last received (its date is
-shown next to the frame rate). Herd changes, tests and training still need the server.
+link, and **En direct** recognizes the cows with the herd as it was last received (its date is
+shown next to the frame rate). Herd changes, detailed photo analysis and training still need the server.
 While filming, a line on the picture says what to do when no cow can be recognized well:
 come closer, step back, film the cow whole and from the side, or keep filming a few seconds.
 
@@ -92,7 +90,7 @@ On the server, the rate depends on the computer: about 1 to 1.5 frames per secon
 more on a GPU. On the phone, it depends on the phone (about 3 frames per second on a recent PC).
 Each cow's embeddings are averaged over its good views, so keep a cow in frame for a few
 seconds for a stable answer. The name uses the model's saved threshold and a margin of 0.05;
-the screen stays awake while filming, and the camera stops when you leave the page.
+the screen stays awake while filming, and the camera stops when you switch modes or leave the page.
 
 #### From anywhere, with Tailscale (recommended)
 
@@ -160,7 +158,7 @@ address.
 
 Day to day, just open the app. When the server is off, the phone opens its own copy of the app
 (a service worker keeps it, so open the app once while the server is on) with an orange banner:
-**Direct** still recognizes the cows on the phone (see Live camera above), and **Démarrer le
+**Identifier → En direct** still recognizes the cows on the phone (see Live camera above), and **Démarrer le
 serveur** opens the start page, which asks for the password the first time; about a minute later
 the app opens by itself. That page calls the **wake page** (its address is `WAKE_URL` in
 `deploy\.env`), which can also be opened directly: when the server is off it asks for the same
@@ -221,7 +219,9 @@ it opens directly as before.
    The model adds the best views to cows it clearly recognizes and creates a cow **without
    number** (« Sans numéro #12 ») for an unknown cow with enough good views. Uncertain or badly
    seen cows are skipped. A cow seen in several clips is saved once. Clips are read over their
-   whole length, 60 frames at most. In the report, choose **Numéroter les nouvelles vaches** to
+   whole length, up to 3 frames per second (the sharpest of each slice) and 60 frames at most.
+   Move slowly in good light: 1080p at 30 fps is plenty (frames are reduced to 1280 px). In the
+   report, choose **Numéroter les nouvelles vaches** to
    jump to **À identifier** and enter each ear tag number. If a number already exists, confirm
    before merging the two records. On a cow's page, **Fusionner avec…** merges duplicates and
    **Déplacer…** on a photo moves it to the right cow (or to a new cow without number). Name or
@@ -249,7 +249,7 @@ it opens directly as before.
    where no cow was found (the whole picture, background included, then stands for the cow).
 3. **Modèles → Évaluer sur le troupeau**, then choose a threshold from the histogram. The census
    uses this threshold too (0.60 until calibrated), so calibrate it early.
-4. **Test.** Drop a photo or clip that is not in the herd. Each unknown cow with enough good
+4. **Identifier → Photo ou vidéo.** Drop a photo or clip that is not in the herd. Each unknown cow with enough good
    views joins the herd automatically as a cow without number; give it its number right
    there, or undo. To add a recognized cow's views to the herd, confirm it with
    **Ajouter au troupeau**. Check the ear tag first; the herd is the ground truth.
@@ -269,7 +269,7 @@ trained before this change saw whole images and should be retrained on the crops
 Each cow crop is resized to 224 × 224 and turned into a 512-number feature vector
 (*embedding*) with length 1. The similarity between two captures is the dot product of
 their embeddings (cosine similarity): the sum of the "Accord" (agreement) row in the
-fingerprint comparison of the Test view, which can also sort features by contribution and
+fingerprint comparison in **Photo ou vidéo**, which can also sort features by contribution and
 show each feature's values on hover.
 A cow's score is its best-matching herd photo. In clips, each box continues a cow seen in
 the previous frames when the embeddings match, or when the boxes overlap and the
@@ -292,7 +292,7 @@ times faster than PyTorch, and about 1.5 times faster for embeddings. A model is
 the background when it is added or trained (and at startup for the default model, a minute
 or so the first time); PyTorch serves it until then, with the same embeddings within 0.001.
 Dropped clips are analyzed after the fact
-(about one frame per second, 20 at most). The **Direct** tab analyzes the camera as fast as the
+(about one frame per second, 20 at most). **En direct** analyzes the camera as fast as the
 computer allows instead, frame after frame, with the same detection, tracking and decision.
 
 ## Where data is stored
@@ -308,10 +308,11 @@ Everything lives in the library folder (`data\library` by default, or `--data`):
 - `photos\<id>.jpg` and `photos\<id>_thumb.jpg`: the normalized herd photos.
 - `models\<id>.pth`: model weights.
 
-The embedding of a capture dropped on the Test page is computed in memory and never
+The embedding of a capture analyzed in **Photo ou vidéo** is computed in memory and never
 saved. The best views of each cow it shows (6 at most) stay in memory for half an hour, so an
-unknown cow can join the herd, automatically, or a known one when you confirm it. Live camera frames are
-never saved either. `tls\cert.pem` and `tls\key.pem` hold the self-signed certificate used by `--https`.
+unknown cow can join the herd, automatically, or a known one when you confirm it. The live stream
+is not saved; taking a photo sends that frame for detailed analysis. `tls\cert.pem` and `tls\key.pem`
+hold the self-signed certificate used by `--https`.
 `ondevice\` holds the ONNX exports of the detector and of each model (run by the server, and
 downloaded by phones for on-device analysis) and onnxruntime-web: rebuilt on demand, so it can
 be deleted and is not copied by `deploy\aws.ps1 push-data`.

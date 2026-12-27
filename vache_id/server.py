@@ -40,7 +40,7 @@ from vache_id.media import PHOTO_TYPES, VIDEO_TYPES, fingerprint, normalize, rea
 from vache_id.networks import BACKBONES, DROPOUT, EMBED_DIM, IMAGE_SIZE, ReIDNet, save_checkpoint
 from vache_id.ondevice import FORMAT, RUNTIME_FILES, RUNTIME_VERSION, OnDevice
 from vache_id.tls import self_signed
-from vache_id.tracking import SPLIT_MARGIN, TRACK_IOU, Track, Tracker
+from vache_id.tracking import MAX_GAP, SPLIT_MARGIN, TRACK_IOU, Track, Tracker
 from vache_id.training import ACTIVE, Job, TrainingSettings, describe_split, prepare_split, run, steps_per_epoch
 
 logger = logging.getLogger(__name__)
@@ -60,8 +60,10 @@ LIVE_FRAME_BYTES = 8 * 1024 * 1024
 # Tested captures whose cows can still be added to the herd: the latest few, for half an hour.
 CAPTURES = 4
 CAPTURE_IDLE_SECONDS = 1800
-# Herd census: images read from each clip, spread over the whole clip, and size of the previews sent back.
+# Herd census: images read from each clip (up to a few per second, spread over the whole clip), and size of the
+# previews sent back. A cow stays followed while missed for MAX_GAP seconds' worth of frames.
 CENSUS_FRAMES = 60
+CENSUS_PER_SECOND = 3
 CENSUS_PREVIEW = 240
 SESSION_COOKIE = "vache_id_session"
 SESSION_SECONDS = 365 * 24 * 3600
@@ -708,9 +710,13 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                     views = Views()
                     count = 0
                     try:
-                        with closing(read_media(contents, suffix, CENSUS_FRAMES, spread=True)) as frames:
+                        with closing(read_media(contents, suffix, CENSUS_FRAMES, spread=True,
+                                                per_second=CENSUS_PER_SECOND)) as frames:
                             for seconds, image in frames:
                                 count += 1
+                                if count == 2:
+                                    # Frames are evenly spaced: keep the tracker's patience at MAX_GAP seconds.
+                                    tracker.max_gap = max(MAX_GAP, round(MAX_GAP / max(seconds, 1e-3)))
                                 source = filename if suffix in PHOTO_TYPES else f"{filename} · {seconds:.0f}s"
                                 for sighting in observe(image, model_id, tracker, whole=engine.detector is None):
                                     keep(views, sighting, source)

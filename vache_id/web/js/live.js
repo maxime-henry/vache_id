@@ -1,5 +1,5 @@
 import {
-  DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, button, cowColor, date, decide, empty, h, hero, ndjson, photoUrl,
+  DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, busy, button, cowColor, date, decide, empty, h, ndjson, photoUrl,
   progress, put, refresh, score, segmented, store, tip, toast, waiting } from "./core.js";
 import { keepGallery, keptGallery, prepare, release } from "./ondevice.js";
 
@@ -32,7 +32,7 @@ function cameraError(error) {
   return error.message;
 }
 
-export default function liveView(root, modelParam) {
+export default function liveView(root, modelParam, onCapture) {
   const state = {
     modelId: null, facing: "environment", running: false, generation: 0, session: null, gallery: null,
     stream: null, wakeLock: null, tracks: new Map(), visible: new Set(), rate: null, elapsed: null, error: null, missed: 0,
@@ -41,7 +41,7 @@ export default function liveView(root, modelParam) {
     // Where frames are analyzed: "device" (this phone, see ondevice.js) or "server". WebGPU makes the phone fast.
     compute: localStorage.getItem(COMPUTE_KEY) ?? (navigator.gpu ? "device" : "server"), local: null,
   };
-  const video = h("video", { playsInline: true, muted: true, autoplay: true });
+  const video = h("video", { playsInline: true, muted: true, autoplay: true, onLoadeddata: () => renderControls() });
   video.setAttribute("playsinline", "");
   video.setAttribute("muted", "");
   const canvas = document.createElement("canvas");
@@ -59,7 +59,7 @@ export default function liveView(root, modelParam) {
   const initial = h("div", { class: "card loading-card", role: "status" }, waiting("Chargement des modèles…"));
   const content = h("div", {}, initial);
 
-  root.append(hero("Direct", "Filmez le troupeau : chaque vache est repérée, suivie et reconnue en continu."), content);
+  root.append(content);
 
   const model = () => store.models.find((item) => item.id === state.modelId);
   const threshold = () => model()?.threshold ?? FALLBACK_THRESHOLD;
@@ -83,7 +83,7 @@ export default function liveView(root, modelParam) {
     put(toolbar,
       h("label", { class: "field grow live-model" },
         h("span", { class: "field-label" }, "Modèle",
-          tip("Le réseau qui reconnaît les vaches. Le direct utilise son threshold enregistré (à régler sur la page Test ou Modèles) et une marge de ",
+          tip("Le réseau qui reconnaît les vaches. Le direct utilise son threshold enregistré (à régler dans le mode Photo ou vidéo, ou dans Modèles) et une marge de ",
             DEFAULT_MARGIN.toFixed(2), " : une vache n'est nommée que si son score atteint le threshold et devance la deuxième d'au moins la marge. Changer de modèle remet le suivi à zéro."),
           h("span", { class: "muted" }, ` · threshold ${threshold().toFixed(2)}${current?.threshold != null ? "" : " (par défaut)"}`)),
         select),
@@ -108,7 +108,10 @@ export default function liveView(root, modelParam) {
   function renderControls() {
     stage.classList.toggle("idle", !state.stream);
     footer.hidden = !state.running;
+    const snapshot = button("Prendre une photo", () => busy(snapshot, capture), "primary",
+      { disabled: !state.stream || !video.videoWidth });
     put(controls,
+      snapshot,
       button("Arrêter", stop, "secondary"),
       button("Réinitialiser le suivi", reset, "plain", { disabled: !state.stream }));
     if (state.running && !state.stream) {
@@ -236,13 +239,22 @@ export default function liveView(root, modelParam) {
     renderList();
   }
 
-  function grab() {
-    const scale = Math.min(1, MAX_SIDE / Math.max(video.videoWidth, video.videoHeight));
-    canvas.width = Math.round(video.videoWidth * scale);
-    canvas.height = Math.round(video.videoHeight * scale);
-    canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
-    return new Promise((resolve, reject) => canvas.toBlob(
+  function grab(target = canvas, maxSide = MAX_SIDE) {
+    const scale = Math.min(1, maxSide / Math.max(video.videoWidth, video.videoHeight));
+    target.width = Math.round(video.videoWidth * scale);
+    target.height = Math.round(video.videoHeight * scale);
+    target.getContext("2d").drawImage(video, 0, 0, target.width, target.height);
+    return new Promise((resolve, reject) => target.toBlob(
       (blob) => (blob ? resolve(blob) : reject(new Error("Impossible de lire l'image de la caméra."))), "image/jpeg", QUALITY));
+  }
+
+  async function capture() {
+    if (store.offline) throw new Error("La photo ne peut pas être analysée en détail hors ligne.");
+    const { generation, modelId } = state;
+    const blob = await grab(document.createElement("canvas"), Infinity);
+    if (generation === state.generation) {
+      await onCapture(new File([blob], "capture.jpg", { type: blob.type }), modelId);
+    }
   }
 
   // Index the herd for the chosen model (once per model) and open a fresh tracking session on the server.
@@ -312,7 +324,8 @@ export default function liveView(root, modelParam) {
     }
     if (!gallery) {
       gallery = await keptGallery(state.modelId);
-      if (!gallery) throw new Error(`Aucun troupeau enregistré sur ${HERE} pour ce modèle : lancez une fois le Direct avec le serveur allumé.`);
+      if (generation !== state.generation) return false;
+      if (!gallery) throw new Error(`Aucun troupeau enregistré sur ${HERE} pour ce modèle : lancez une fois le mode En direct avec le serveur allumé.`);
       state.kept = gallery.kept_at;
     }
     const local = await prepare(gallery, (label, fraction) => {
@@ -362,10 +375,12 @@ export default function liveView(root, modelParam) {
     }
   }
 
-  async function analyze() {
+  async function analyze(generation) {
     if (state.local) return state.local.frame(video);
+    const blob = await grab();
+    if (generation !== state.generation) return null;
     const form = new FormData();
-    form.append("file", await grab(), "frame.jpg");
+    form.append("file", blob, "frame.jpg");
     return api(`/live/${state.session}/frame`, { method: "POST", form });
   }
 
@@ -380,7 +395,7 @@ export default function liveView(root, modelParam) {
       }
       const local = state.local;
       try {
-        const result = await analyze();
+        const result = await analyze(generation);
         if (generation !== state.generation) return;
         failures = 0;
         const now = performance.now();
@@ -495,7 +510,7 @@ export default function liveView(root, modelParam) {
         h("pre", {}, h("code", {}, "uv run vache-id --host 0.0.0.0 --https")),
         h("p", {}, "Ouvrez ensuite ", h("code", {}, https), " sur ce téléphone et acceptez l'avertissement du certificat",
           TOUCH ? " (Safari : Afficher les détails → visiter ce site web)." : "."),
-        h("p", { class: "caption" }, "En attendant, la page ", h("a", { href: "#/test" }, "Test"), " analyse une vidéo filmée avec l'appareil photo.")));
+        h("p", { class: "caption" }, "En attendant, le mode Photo ou vidéo peut analyser un fichier filmé avec l'appareil photo.")));
     }
     if (!store.models.length) {
       return put(content, empty("Aucun modèle", "Ajoutez un modèle pré-entraîné pour reconnaître les vaches en direct.",
@@ -516,11 +531,14 @@ export default function liveView(root, modelParam) {
   }
 
   document.addEventListener("visibilitychange", onVisibility);
-  refresh("models", "status").then(render).catch((error) => toast(error.message, "error"))
+  let disposed = false;
+  refresh("models", "status").then(() => { if (!disposed) render(); })
+    .catch((error) => { if (!disposed) toast(error.message, "error"); })
     .finally(() => initial.remove());
   return () => {
+    disposed = true;
     document.removeEventListener("visibilitychange", onVisibility);
     stop();
-              release();
+    release();
   };
 }

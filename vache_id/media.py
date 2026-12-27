@@ -6,11 +6,22 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import cv2
+import numpy as np
 from PIL import Image, ImageOps
 
 PHOTO_TYPES = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 VIDEO_TYPES = (".mp4", ".mov", ".m4v", ".avi")
 MAX_SIDE = 1280
+# Frames compared in each slice of a clip, keeping the sharpest (decoding every 4K frame would be too slow).
+CANDIDATES = 4
+
+
+def sharpness(frame: np.ndarray) -> float:
+    """Variance of the Laplacian on a small grey copy: higher when sharper (less motion blur)."""
+    height, width = frame.shape[:2]
+    scale = 480 / max(height, width)
+    small = cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))), interpolation=cv2.INTER_AREA)
+    return float(cv2.Laplacian(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), cv2.CV_32F).var())
 
 
 def normalize(image: Image.Image) -> Image.Image:
@@ -23,10 +34,12 @@ def fingerprint(image: Image.Image) -> str:
     return sha256(f"{image.width}x{image.height}:".encode() + image.tobytes()).hexdigest()
 
 
-def read_media(contents: bytes, suffix: str, max_frames: int, spread: bool = False) -> Iterator[tuple[float, Image.Image]]:
-    """Yield (seconds, image) pairs: the photo itself, or about one frame per second of a clip.
+def read_media(contents: bytes, suffix: str, max_frames: int, spread: bool = False,
+               per_second: float = 1.0) -> Iterator[tuple[float, Image.Image]]:
+    """Yield (seconds, image) pairs: the photo itself, or the sharpest frame of each 1/`per_second` slice of a clip.
 
-    With `spread`, a clip longer than `max_frames` seconds is sampled more sparsely so its end is read too.
+    `seconds` is where the slice starts, so frames are evenly spaced. With `spread`, a clip too long for
+    `max_frames` slices gets longer slices so its end is read too.
     """
     suffix = suffix.lower()
     if suffix in PHOTO_TYPES:
@@ -43,17 +56,26 @@ def read_media(contents: bytes, suffix: str, max_frames: int, spread: bool = Fal
             fps = capture.get(cv2.CAP_PROP_FPS)
             if not capture.isOpened() or not isfinite(fps) or not 0 < fps <= 240:
                 raise ValueError("Impossible d'ouvrir cette vidéo. Essayez un fichier MP4.")
-            stride = max(1, round(fps))
+            stride = max(1, round(fps / per_second))
             if spread and (count := capture.get(cv2.CAP_PROP_FRAME_COUNT)) > 0:
                 stride = max(stride, ceil(count / max_frames))
+            step = ceil(stride / CANDIDATES)
             index = sampled = 0
+            best, best_score = None, -1.0
             while sampled < max_frames and capture.grab():
-                if index % stride == 0:
+                offset = index % stride
+                if offset % step == 0:
                     ok, frame = capture.retrieve()
                     if not ok:
                         raise ValueError("Une image de la vidéo n'a pas pu être décodée.")
-                    yield index / fps, normalize(Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
-                    sampled += 1
+                    if (score := sharpness(frame)) > best_score:
+                        best, best_score = frame, score
                 index += 1
+                if index % stride == 0:
+                    yield (index - stride) / fps, normalize(Image.fromarray(cv2.cvtColor(best, cv2.COLOR_BGR2RGB)))
+                    sampled += 1
+                    best, best_score = None, -1.0
+            if best is not None and sampled < max_frames:
+                yield (index - index % stride) / fps, normalize(Image.fromarray(cv2.cvtColor(best, cv2.COLOR_BGR2RGB)))
         finally:
             capture.release()

@@ -99,7 +99,7 @@ export default function modelsView(root) {
         { title: "Compare chaque photo du troupeau à toutes les autres pour mesurer le modèle et choisir un threshold." });
       const actions = h("div", { class: "row" },
         evaluate,
-        h("a", { class: "button secondary small", href: `#/test/${model.id}` }, "Tester"),
+        h("a", { class: "button secondary small", href: `#/identify/${model.id}` }, "Tester"),
         model.default ? null : button("Définir par défaut", () => update(model, { default: true }), "secondary small"),
         button("Renommer", () => {
           const name = prompt("Nom du modèle", model.name);
@@ -212,7 +212,7 @@ export default function modelsView(root) {
           "Sur peu de photos, la part mesurée est très incertaine : il est donc plus strict que « 5 % des scores orange » (sous 45 scores orange, il les rejette tous).")),
       report.clip_photos
         ? h("p", { class: "caption" }, `${report.clip_photos} photos viennent de vidéos : elles ne sont jamais comparées aux autres images de la même vidéo, presque identiques, qui gonfleraient les scores.`)
-        : h("p", { class: "notice" }, "Si des photos d'une même vache ont été prises à quelques secondes d'intervalle, elles se ressemblent trop : ces chiffres sont alors optimistes. Pour une mesure honnête, testez des photos d'un autre jour (page Test) ou lancez le benchmark (voir le README)."),
+        : h("p", { class: "notice" }, "Si des photos d'une même vache ont été prises à quelques secondes d'intervalle, elles se ressemblent trop : ces chiffres sont alors optimistes. Pour une mesure honnête, testez des photos d'un autre jour dans Identifier ou lancez le benchmark (voir le README)."),
       report.training_photos
         ? h("p", { class: "caption" }, `Les ${report.training_photos} photos qui ont servi à entraîner ce modèle ne sont pas utilisées comme requêtes : il les connaît par cœur.`)
         : model.parent_id ? h("p", { class: "notice" }, "Ce modèle a été entraîné avant que Vache ID ne retienne ses photos d'entraînement : ces chiffres sont optimistes. Les chiffres held-out ci-dessus sont l'estimation honnête.") : null,

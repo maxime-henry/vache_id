@@ -320,7 +320,7 @@ function listView(root) {
         h("h2", {}, run.done ? (run.error ? "Recensement interrompu" : "Recensement terminé") : "Recensement en cours",
           tip("Chaque vache repérée est suivie d'une image à l'autre, puis comparée au troupeau avec le modèle « ", run.model.name,
             " ». Reconnue (score au-dessus du threshold, avec la marge) : ses meilleures vues s'ajoutent à ses photos. Une inconnue devient une vache sans numéro si elle est bien visible (au moins deux bonnes vues pour une vidéo qui fournit plusieurs images). Incertaine ou mal vue : elle est ignorée.",
-            h("br"), h("br"), "Une même vache vue dans plusieurs fichiers n'est enregistrée qu'une fois. Une vidéo est lue sur toute sa longueur (60 images au plus).")),
+            h("br"), h("br"), "Une même vache vue dans plusieurs fichiers n'est enregistrée qu'une fois. Une vidéo est lue sur toute sa longueur : jusqu'à 3 images par seconde, la plus nette de chaque instant (60 au plus). Filmez lentement, bien éclairé ; 1080p suffit.")),
         run.done ? button("Fermer", () => { lastCensus = null; view.update(); }, "plain small") : slots.stage),
       run.error ? h("p", { class: "notice error", role: "alert" }, run.error) : null,
       run.done && !run.error && !run.cows.length

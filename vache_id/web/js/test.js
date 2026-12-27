@@ -1,14 +1,14 @@
 import { fingerprint, scatter } from "./charts.js";
 import {
   DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, busy, button, cowColor, decide as rule, dropTarget, empty, filePicker,
-  h, hero, nameCow, percent, progress, refresh, score, segmented, store, tip, toast, ndjson, photoUrl, put, waiting } from "./core.js";
+  h, nameCow, percent, progress, refresh, score, segmented, store, tip, toast, ndjson, photoUrl, put, waiting } from "./core.js";
 
 const TOP_FEATURES = 20;
 
 const signed = (value) => `${value >= 0 ? "+" : "−"}${Math.abs(value).toFixed(4)}`;
 const sum = (values) => values.reduce((total, value) => total + value, 0);
 
-export default function testView(root, modelParam) {
+export default function photoView(root, modelParam) {
   const state = { modelId: null, threshold: FALLBACK_THRESHOLD, margin: DEFAULT_MARGIN, run: null, timer: null, sorted: false, fingerprint: null };
   const initial = h("div", { class: "card loading-card", role: "status" }, waiting("Chargement des modèles…"));
   const results = h("div", { class: "results" }, initial);
@@ -21,10 +21,7 @@ export default function testView(root, modelParam) {
       : "ou cliquez pour choisir · chaque vache visible est repérée et reconnue séparément"));
   dropTarget(drop, ([file]) => start(file));
 
-  root.append(
-    hero("Test", `${TOUCH ? "Choisissez" : "Déposez"} une capture et regardez-la devenir des features, des scores puis une décision, image par image.`),
-    toolbar, drop, results,
-  );
+  root.append(toolbar, drop, results);
 
   const model = () => store.models.find((item) => item.id === state.modelId);
 
@@ -88,6 +85,7 @@ export default function testView(root, modelParam) {
 
   async function start(file) {
     if (!file) return;
+    if (store.offline) return toast("L’analyse détaillée nécessite le serveur. Utilisez le mode En direct hors ligne.", "error");
     if (!state.modelId) return toast("Ajoutez d'abord un modèle.", "error");
     pause();
     const run = state.run = {
@@ -638,7 +636,21 @@ export default function testView(root, modelParam) {
     }
   }
 
-  refresh("models", "cows", "status").then(render).catch((error) => toast(error.message, "error"))
+  const ready = refresh("models", "cows", "status").then(() => {
+    render();
+    return true;
+  }).catch((error) => {
+    toast(error.message, "error");
+    return false;
+  })
     .finally(() => initial.remove());
-  return pause;
+  return {
+    pause,
+    async capture(file, modelId) {
+      if (!await ready || !root.isConnected) return;
+      if (!store.models.some((item) => item.id === modelId)) throw new Error("Le modèle utilisé en direct n’est plus disponible.");
+      choose(modelId);
+      return start(file);
+    },
+  };
 }
