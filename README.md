@@ -195,11 +195,13 @@ changes, commit not pushed, or build still running) `deploy` says why, and the s
 image itself as before, which takes several minutes on the small server. Commits that change
 only other files, such as `deploy\`, reuse the image of the last app change.
 
-GitHub creates the image's package as private, and the server cannot download it until it is
-public. Once, after the first build, open the
+GitHub usually creates the image's package as private, and the server cannot download it until it
+is public. In this repository, a public fork, the package is public from the first build (packages
+of public forks follow their visibility, which then cannot be changed). In a repository that is not
+a fork, open the
 [package settings](https://github.com/users/maxime-henry/packages/container/vache_id/settings)
-and choose **Danger Zone → Change visibility → Public**. Until then, `deploy` builds on the
-server and repeats this hint.
+once, after the first build, and choose **Danger Zone → Change visibility → Public**. Until then,
+`deploy` builds on the server and repeats this hint.
 
 The app asks for a password whenever `VACHE_ID_PASSWORD` is set; without it (the default)
 it opens directly as before.
