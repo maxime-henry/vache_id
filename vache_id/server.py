@@ -15,20 +15,22 @@ from base64 import b64encode
 from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import date
 from html import escape
 from io import BytesIO
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Literal
 
 import cv2
 import numpy as np
 import uvicorn
-from fastapi import FastAPI, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -86,14 +88,22 @@ FOREVER = "private, max-age=31536000, immutable"
 
 
 class CowIn(BaseModel):
-    """No name makes an unnamed cow, to be given its number later."""
+    """Census/import can leave the tag unset until the cow is numbered."""
+    number: str | None = Field(None, min_length=1, max_length=80)
     name: str | None = Field(None, min_length=1, max_length=80)
 
 
 class CowPatch(BaseModel):
-    name: str = Field(min_length=1, max_length=80)
-    # When another cow already has this name: make the two one cow instead of refusing.
+    number: str = Field(min_length=1, max_length=80)
+    # A confirmed duplicate tag makes the two records one instead of refusing.
     merge: bool = False
+
+
+class CowProfilePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str | None = Field(None, max_length=80)
+    birth_date: date | None = None
+    milk_exclusions: dict[Literal["AVG", "AVD", "ARG", "ARD"], date | None] = Field(default_factory=dict)
 
 
 class MergeIn(BaseModel):
@@ -293,12 +303,22 @@ def _streamed(lines: Iterator[str], folder: Path) -> StreamingResponse:
                              background=BackgroundTask(shutil.rmtree, folder, ignore_errors=True))
 
 
+def _loopback(host: str | None) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ip_address(host or "").is_loopback
+    except ValueError:
+        return False
+
+
 def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | None = None,
-               password: str | None = None, wake_url: str | None = None) -> FastAPI:
+               password: str | None = None, wake_url: str | None = None, deployed: bool = False) -> FastAPI:
     """`detector` finds the cows in each image; without pretrained weights none is used and images stay whole.
 
     With a `password`, every page and API call needs signing in first at /login.
     `wake_url` is the wake page (deploy/wake) that the offline page calls to start a switched-off server.
+    Model management and training are loopback-only, and never available in a deployment.
     With pretrained weights, the models are exported for ONNX Runtime ahead of use (see `prepare`).
     """
     library = Library(data_dir)
@@ -310,6 +330,16 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
     jobs: dict[str, Job] = {}
     jobs_lock = threading.Lock()
     app = FastAPI(title="Vache ID")
+
+    def local_tools_available(request: Request) -> bool:
+        return (not deployed and request.client is not None and _loopback(request.client.host)
+                and _loopback(request.url.hostname))
+
+    async def require_local_tools(request: Request) -> None:
+        if not local_tools_available(request):
+            raise HTTPException(403, "Cette fonction est réservée à l'application locale sur le PC.")
+
+    local_tools = APIRouter(dependencies=[Depends(require_local_tools)], include_in_schema=not deployed)
 
     def prepare(model_id: str | None) -> None:
         """In the background, load the detector and export a model for ONNX Runtime ahead of their first use: the
@@ -392,9 +422,10 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                   and (detection is not None or engine.detector is None))
 
     @app.get("/api/status")
-    def status() -> dict:
+    def status(request: Request) -> dict:
         cows = library.cows()
-        job = active_job()
+        local = local_tools_available(request)
+        job = active_job() if local else None
         return {
             "device": device.type,
             "detection": engine.detector is not None,
@@ -403,6 +434,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
             "photos": sum(cow["photos"] for cow in cows),
             "models": len(library.models()),
             "default_model": library.preference("default_model"),
+            "local_tools": local,
             "training": job.snapshot() if job else None,
         }
 
@@ -412,15 +444,23 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
 
     @app.post("/api/cows", status_code=201)
     def create_cow(body: CowIn) -> dict:
-        return library.create_cow(body.name)
+        return library.create_cow(body.number, body.name)
 
     @app.get("/api/cows/{cow_id}")
     def get_cow(cow_id: int) -> dict:
         return library.cow(cow_id)
 
     @app.patch("/api/cows/{cow_id}")
-    def rename_cow(cow_id: int, body: CowPatch) -> dict:
-        return library.rename_cow(cow_id, body.name, body.merge)
+    def number_cow(cow_id: int, body: CowPatch) -> dict:
+        return library.number_cow(cow_id, body.number, body.merge)
+
+    @app.patch("/api/cows/{cow_id}/profile")
+    def update_cow_profile(cow_id: int, body: CowProfilePatch) -> dict:
+        return library.update_cow_profile(
+            cow_id, name=body.name, birth_date=body.birth_date.isoformat() if body.birth_date else None,
+            fields=body.model_fields_set,
+            milk_exclusions={teat: end.isoformat() if end else None for teat, end in body.milk_exclusions.items()},
+        )
 
     @app.post("/api/cows/{cow_id}/merge")
     def merge_cow(cow_id: int, body: MergeIn) -> dict:
@@ -518,15 +558,21 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
         return FileResponse(path, media_type="image/jpeg",
                             headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
-    @app.get("/api/backbones")
+    @app.get("/api/model-options")
+    def model_options() -> list[dict]:
+        default = library.preference("default_model")
+        return [{"id": model["id"], "name": model["name"], "threshold": model["threshold"],
+                 "default": model["id"] == default} for model in library.models()]
+
+    @local_tools.get("/api/backbones")
     def backbones() -> dict:
         return BACKBONES
 
-    @app.get("/api/models")
+    @local_tools.get("/api/models")
     def list_models() -> list[dict]:
         return [model_view(model) for model in library.models()]
 
-    @app.post("/api/models", status_code=201)
+    @local_tools.post("/api/models", status_code=201)
     def create_model(body: ModelIn) -> dict:
         try:
             net = ReIDNet(body.backbone, EMBED_DIM, DROPOUT, pretrained=pretrained)
@@ -543,14 +589,14 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
         prepare(model["id"])
         return model_view(model)
 
-    @app.patch("/api/models/{model_id}")
+    @local_tools.patch("/api/models/{model_id}")
     def update_model(model_id: str, body: ModelPatch) -> dict:
         model = library.update_model(model_id, name=body.name, threshold=body.threshold)
         if body.default:
             library.set_preference("default_model", model_id)
         return model_view(model)
 
-    @app.delete("/api/models/{model_id}", status_code=204)
+    @local_tools.delete("/api/models/{model_id}", status_code=204)
     def delete_model(model_id: str) -> Response:
         job = active_job()
         if job and job.settings.base_model_id == model_id:
@@ -562,7 +608,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
             library.set_preference("default_model", remaining[-1]["id"])
         return Response(status_code=204)
 
-    @app.post("/api/models/{model_id}/evaluate")
+    @local_tools.post("/api/models/{model_id}/evaluate")
     def evaluate(model_id: str) -> StreamingResponse:
         library.model(model_id)
 
@@ -652,7 +698,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                 yield _line({"type": "model", "id": model["id"], "name": model["name"],
                              "threshold": model["threshold"], "capture": capture.id})
                 gallery = yield from _index(engine, model_id)
-                names = {cow["id"]: cow["name"] for cow in library.cows()}
+                names = {cow["id"]: cow["label"] for cow in library.cows()}
                 projection = _projection(gallery.vectors)
                 points = []
                 if projection:
@@ -741,9 +787,9 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                 result["reason"] = "déjà dans le troupeau"
             else:
                 result.update(action="known" if outcome == "known" else "created", cow_id=cow["id"],
-                              name=cow["name"], added=saved["added"])
+                              name=cow["label"], added=saved["added"])
                 if outcome == "unknown":
-                    names[cow["id"]] = cow["name"]
+                    names[cow["id"]] = cow["label"]
                     vector = track.embedding.astype(np.float32)
                     gallery = Gallery(
                         photo_ids=np.append(gallery.photo_ids, -1), cow_ids=np.append(gallery.cow_ids, cow["id"]),
@@ -766,7 +812,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                 yield _line({"type": "model", "id": model["id"], "name": model["name"],
                              "threshold": model["threshold"]})
                 gallery = yield from _index(engine, model_id)
-                names = {cow["id"]: cow["name"] for cow in library.cows()}
+                names = {cow["id"]: cow["label"] for cow in library.cows()}
                 threshold = model["threshold"] or FALLBACK_THRESHOLD
                 for number, (filename, contents) in enumerate(uploads, start=1):
                     suffix = Path(filename).suffix.lower()
@@ -833,7 +879,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                 gallery = yield from _index(engine, model_id)
                 session = LiveSession(
                     id=secrets.token_urlsafe(12), model_id=model_id, gallery=gallery,
-                    names={cow["id"]: cow["name"] for cow in library.cows()},
+                    names={cow["id"]: cow["label"] for cow in library.cows()},
                     tracker=Tracker(model["threshold"] or DEFAULT_TRACK_SIMILARITY, LIVE_MAX_GAP))
                 open_live(session)
                 yield _line({"type": "session", "id": session.id, "photos": len(gallery),
@@ -908,7 +954,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                                  "iou": TRACK_IOU, "split_margin": SPLIT_MARGIN, "jump": JUMP,
                                  "steady_steps": STEADY_STEPS},
                     "top_matches": TOP_MATCHES,
-                    "names": {cow["id"]: cow["name"] for cow in library.cows()},
+                    "names": {cow["id"]: cow["label"] for cow in library.cows()},
                     "photo_ids": gallery.photo_ids.tolist(),
                     "cow_ids": gallery.cow_ids.tolist(),
                     # Little-endian float32, one row of `dim` values per herd photo.
@@ -947,18 +993,18 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                             media_type="application/wasm" if name.endswith(".wasm") else "text/javascript",
                             headers={"Cache-Control": FOREVER, **ISOLATED})
 
-    @app.get("/api/training")
+    @local_tools.get("/api/training")
     def list_jobs() -> list[dict]:
         return sorted((job.snapshot() for job in jobs.values()), key=lambda job: -job["created_at"])
 
-    @app.post("/api/training/plan")
+    @local_tools.post("/api/training/plan")
     def plan_training(settings: TrainingSettings) -> dict:
         """How a run with these settings would split the herd, and its number of steps (shown before starting)."""
         train, validation, unknown, _ = prepare_split(library, settings)
         return {**describe_split(train, validation, unknown),
                 "steps": steps_per_epoch(len(train), settings) * settings.epochs}
 
-    @app.post("/api/training", status_code=202)
+    @local_tools.post("/api/training", status_code=202)
     def start_training(settings: TrainingSettings) -> dict:
         library.model(settings.base_model_id)
         with jobs_lock:
@@ -980,17 +1026,17 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
             raise HTTPException(404, "Cet entraînement n'existe plus.")
         return jobs[job_id]
 
-    @app.get("/api/training/{job_id}")
+    @local_tools.get("/api/training/{job_id}")
     def get_job(job_id: str) -> dict:
         return find_job(job_id).snapshot()
 
-    @app.post("/api/training/{job_id}/cancel")
+    @local_tools.post("/api/training/{job_id}/cancel")
     def cancel_job(job_id: str) -> dict:
         job = find_job(job_id)
         job.cancelled.set()
         return job.snapshot()
 
-    @app.get("/api/training/{job_id}/events")
+    @local_tools.get("/api/training/{job_id}/events")
     async def job_events(job_id: str, request: Request) -> StreamingResponse:
         job = find_job(job_id)
 
@@ -1007,6 +1053,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
 
         return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
 
+    app.include_router(local_tools)
     app.mount("/", WebFiles(directory=WEB, html=True), name="web")
     return app
 
@@ -1052,5 +1099,7 @@ def main() -> None:
     password = os.environ.get("VACHE_ID_PASSWORD") or None
     if password:
         print("Sign-in required (password from VACHE_ID_PASSWORD).")
-    app = create_app(args.data, password=password, wake_url=os.environ.get("VACHE_ID_WAKE_URL") or None)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", **tls)
+    deployed = os.environ.get("VACHE_ID_DEPLOYED") == "1"
+    app = create_app(args.data, password=password, wake_url=os.environ.get("VACHE_ID_WAKE_URL") or None,
+                     deployed=deployed)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", proxy_headers=deployed, **tls)

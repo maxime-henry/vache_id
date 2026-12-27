@@ -66,15 +66,21 @@ class SightedTileDetector(TileDetector):
         return super().detect(image) if np.asarray(image).max() > 20 else []
 
 
+def local_client(app) -> TestClient:
+    return TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
+
+
 class ApiTests(unittest.TestCase):
+    numbers = {"Daisy": "8034", "Bella": "8035", "Rosa": "8036"}
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.client = TestClient(create_app(self.root / "library", pretrained=False))
+        self.client = local_client(create_app(self.root / "library", pretrained=False))
 
     def cow(self, name: str, seeds: list[int]) -> dict:
-        cow = self.client.post("/api/cows", json={"name": name}).json()
+        cow = self.client.post("/api/cows", json={"number": self.numbers[name], "name": name}).json()
         files = [("files", (f"{name}-{seed}.png", photo(seed), "image/png")) for seed in seeds]
         self.assertEqual(self.client.post(f"/api/cows/{cow['id']}/media", files=files).json()["added"], len(seeds))
         return cow
@@ -84,9 +90,40 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201)
         return response.json()
 
+    def test_deployed_app_blocks_local_tools_even_when_signed_in_on_loopback(self):
+        model = self.model()
+        client = local_client(create_app(self.root / "library", pretrained=False, password="test", deployed=True))
+        self.assertEqual(client.post("/login", data={"password": "test"}, follow_redirects=False).status_code, 303)
+        self.assertFalse(client.get("/api/status").json()["local_tools"])
+        self.assertEqual(client.get("/api/model-options").json(),
+                         [{"id": model["id"], "name": model["name"], "threshold": None, "default": True}])
+        self.assertEqual(client.get("/api/cows").status_code, 200)
+
+        path = f"/api/models/{model['id']}"
+        for method, url in [
+            ("GET", "/api/backbones"), ("GET", "/api/models"), ("POST", "/api/models"),
+            ("PATCH", path), ("DELETE", path), ("POST", f"{path}/evaluate"),
+            ("GET", "/api/training"), ("POST", "/api/training"), ("POST", "/api/training/plan"),
+            ("GET", "/api/training/job"), ("POST", "/api/training/job/cancel"),
+            ("GET", "/api/training/job/events"),
+        ]:
+            with self.subTest(method=method, url=url):
+                self.assertEqual(client.request(method, url).status_code, 403)
+
+    def test_local_tools_require_a_loopback_peer_and_address(self):
+        self.assertTrue(self.client.get("/api/status").json()["local_tools"])
+        self.assertEqual(self.client.get("/api/training").json(), [])
+        lan = TestClient(self.client.app, base_url="http://localhost", client=("192.168.1.2", 50000),
+                         headers={"X-Forwarded-For": "127.0.0.1"})
+        for client, url in [(lan, ""), (self.client, "http://vache.example")]:
+            with self.subTest(url=url):
+                self.assertFalse(client.get(f"{url}/api/status").json()["local_tools"])
+                self.assertEqual(client.get(f"{url}/api/models").status_code, 403)
+                self.assertEqual(client.get(f"{url}/api/model-options").status_code, 200)
+
     def test_ingestion_deduplicates_and_reports_unreadable_files(self):
         cow = self.cow("Daisy", [1])
-        self.assertEqual(self.client.post("/api/cows", json={"name": "daisy"}).status_code, 409)
+        self.assertEqual(self.client.post("/api/cows", json={"number": "8034", "name": "Other"}).status_code, 409)
         response = self.client.post(f"/api/cows/{cow['id']}/media", files=[
             ("files", ("again.png", photo(1), "image/png")),
             ("files", ("walk.avi", clip(self.root / "walk.avi", 3), "video/x-msvideo")),
@@ -127,7 +164,7 @@ class ApiTests(unittest.TestCase):
         [cow] = frame["cows"]
         self.assertEqual((cow["box"], cow["detected"]), ([0, 0, 1, 1], False))
         self.assertNotIn(frame["duplicates"][0], [match["photo_id"] for match in cow["matches"]])
-        self.assertEqual({match["name"] for match in cow["matches"]}, {"Daisy", "Bella"})
+        self.assertEqual({match["name"] for match in cow["matches"]}, {"8034 · Daisy", "8035 · Bella"})
         self.assertEqual(len(cow["embedding"]), 512)
         self.assertEqual(len(stream[2]["points"]), 4)
 
@@ -154,37 +191,114 @@ class ApiTests(unittest.TestCase):
     def test_unnamed_cows_get_their_number_later_and_merge_with_the_cow_that_has_it(self):
         daisy = self.cow("Daisy", [1])
         stranger = self.client.post("/api/cows", json={}).json()
-        self.assertEqual((stranger["name"], stranger["unnamed"]), (f"Sans numéro #{stranger['id']}", True))
-        self.assertEqual([(cow["name"], cow["unnamed"]) for cow in self.client.get("/api/cows").json()],
-                         [("Daisy", False), (stranger["name"], True)])
+        self.assertEqual((stranger["number"], stranger["name"], stranger["label"]),
+                         (None, None, f"Sans numéro #{stranger['id']}"))
+        self.assertEqual([(cow["number"], cow["unnamed"]) for cow in self.client.get("/api/cows").json()],
+                         [("8034", False), (None, True)])
         files = [("files", ("s.png", photo(2), "image/png"))]
         self.client.post(f"/api/cows/{stranger['id']}/media", files=files)
 
-        self.assertEqual(self.client.patch(f"/api/cows/{stranger['id']}", json={"name": "daisy"}).status_code, 409)
-        merged = self.client.patch(f"/api/cows/{stranger['id']}", json={"name": "daisy", "merge": True}).json()
+        self.assertEqual(self.client.patch(f"/api/cows/{stranger['id']}", json={"number": "8034"}).status_code, 409)
+        merged = self.client.patch(f"/api/cows/{stranger['id']}", json={"number": "8034", "merge": True}).json()
         self.assertEqual((merged["id"], merged["name"], merged["photos"]), (daisy["id"], "Daisy", 2))
         self.assertEqual(self.client.get(f"/api/cows/{stranger['id']}").status_code, 404)
 
         # Merging a named cow into an unnamed one keeps the name.
         other = self.client.post("/api/cows", json={}).json()
         merged = self.client.post(f"/api/cows/{daisy['id']}/merge", json={"into": other["id"]}).json()
-        self.assertEqual((merged["id"], merged["name"], merged["unnamed"], merged["photos"]),
-                         (other["id"], "Daisy", False, 2))
+        self.assertEqual((merged["id"], merged["number"], merged["name"], merged["unnamed"], merged["photos"]),
+                         (other["id"], "8034", "Daisy", False, 2))
         self.assertEqual(self.client.post(f"/api/cows/{other['id']}/merge", json={"into": other["id"]}).status_code, 400)
+
+    def test_ear_tags_keep_leading_zeroes_and_names_do_not_identify_cows(self):
+        first = self.client.post("/api/cows", json={"number": "008034", "name": "Margot"})
+        second = self.client.post("/api/cows", json={"number": "8034", "name": "Margot"})
+        self.assertEqual((first.status_code, second.status_code), (201, 201))
+        self.assertEqual(first.json()["label"], "008034 · Margot")
+        self.assertEqual(self.client.post("/api/cows", json={"number": "80A34"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/cows", json={"number": 8034}).status_code, 422)
+        path = f"/api/cows/{first.json()['id']}"
+        changed = self.client.patch(f"{path}/profile", json={"name": None}).json()
+        self.assertEqual((changed["number"], changed["name"], changed["label"]), ("008034", None, "008034"))
+        self.assertEqual(self.client.patch(path, json={"number": "9000"}).json()["number"], "9000")
+
+    def test_cow_profile_persists_and_only_changes_the_submitted_fields(self):
+        cow = self.client.post("/api/cows", json={"number": "8034"}).json()
+        path = f"/api/cows/{cow['id']}"
+        profile = f"{path}/profile"
+        response = self.client.patch(profile, json={
+            "birth_date": "2022-02-03", "milk_exclusions": {"ARD": "2026-01-07", "AVG": "2026-01-09"},
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["milk_exclusions"], {"ARD": "2026-01-07", "AVG": "2026-01-09"})
+        for invalid in ({"milk_exclusions": {"WRONG": "2026-01-07"}}, {"birth_date": "2022-02-30"}):
+            self.assertEqual(self.client.patch(profile, json=invalid).status_code, 422)
+        self.assertEqual(self.client.patch("/api/cows/999/profile", json={"birth_date": None}).status_code, 404)
+        response = self.client.patch(profile, json={"milk_exclusions": {"AVG": None}})
+        self.assertEqual(response.json()["birth_date"], "2022-02-03")
+        response = self.client.patch(profile, json={"birth_date": None})
+        self.assertEqual(response.json()["milk_exclusions"], {"ARD": "2026-01-07"})
+        restarted = local_client(create_app(self.root / "library", pretrained=False))
+        self.assertEqual(restarted.get(path).json(), response.json())
+        self.assertEqual(restarted.get("/api/cows").json(), [response.json()])
+
+    def test_merging_cows_preserves_the_later_end_per_teat_and_the_known_birth_date(self):
+        source = self.client.post("/api/cows", json={}).json()["id"]
+        target = self.client.post("/api/cows", json={"number": "8034"}).json()["id"]
+        self.client.patch(f"/api/cows/{source}/profile", json={
+            "birth_date": "2022-02-03", "milk_exclusions": {"ARG": "2026-01-09", "ARD": "2026-01-07"},
+        })
+        self.client.patch(f"/api/cows/{target}/profile", json={
+            "milk_exclusions": {"ARD": "2026-01-10", "AVD": "2026-01-06"},
+        })
+        response = self.client.post(f"/api/cows/{source}/merge", json={"into": target})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["birth_date"], "2022-02-03")
+        self.assertEqual(response.json()["milk_exclusions"],
+                         {"ARG": "2026-01-09", "ARD": "2026-01-10", "AVD": "2026-01-06"})
 
     def test_herds_saved_before_unnamed_cows_keep_their_cows_and_photos(self):
         root = self.root / "old"
         root.mkdir()
         with closing(sqlite3.connect(root / "library.sqlite3")) as db, db:
-            db.executescript(SCHEMA.replace("name TEXT UNIQUE", "name TEXT NOT NULL UNIQUE", 1))
+            db.execute("CREATE TABLE cows (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,"
+                       " created_at TEXT NOT NULL)")
+            db.executescript(SCHEMA)
             db.execute("INSERT INTO cows (name, created_at) VALUES ('Daisy', 'then')")
             db.execute("INSERT INTO photos (cow_id, fingerprint, width, height, source, created_at)"
                        " VALUES (1, 'f', 1, 1, 'a.jpg', 'then')")
         library = Library(root)
         self.assertEqual([(cow["name"], cow["photos"]) for cow in library.cows()], [("Daisy", 1)])
+        self.assertTrue(library.cow(1)["unnamed"])
+        self.assertIsNone(library.cow(1)["birth_date"])
+        self.assertEqual(library.cow(1)["milk_exclusions"], {})
         library.create_cow(None)
         library.delete_cow(1)
         self.assertEqual(library.photos(), [])
+
+    def test_migrating_existing_profiles_keeps_numbers_names_photos_and_exclusions(self):
+        root = self.root / "legacy"
+        root.mkdir()
+        with closing(sqlite3.connect(root / "library.sqlite3")) as db, db:
+            db.execute("CREATE TABLE cows (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE COLLATE NOCASE,"
+                       " created_at TEXT NOT NULL, birth_date TEXT, milk_exclusions TEXT NOT NULL DEFAULT '{}')")
+            db.executescript(SCHEMA)
+            db.executemany("INSERT INTO cows (id, name, created_at, birth_date, milk_exclusions) VALUES (?, ?, 'then', ?, ?)", [
+                (3, "008034", "2020-04-01", '{"ARD":"2027-01-02"}'), (4, "Margot", None, "{}"),
+                (5, None, None, "{}"), (20, "Deleted", None, "{}"),
+            ])
+            db.execute("DELETE FROM cows WHERE id = 20")
+            db.execute("INSERT INTO photos (cow_id, fingerprint, width, height, source, created_at)"
+                       " VALUES (3, 'f', 1, 1, 'a.jpg', 'then')")
+        library = Library(root)
+        self.assertEqual([(cow["id"], cow["number"], cow["name"]) for cow in library.cows()],
+                         [(3, "008034", None), (5, None, None), (4, None, "Margot")])
+        self.assertEqual(library.cow(3)["birth_date"], "2020-04-01")
+        self.assertEqual(library.cow(3)["milk_exclusions"], {"ARD": "2027-01-02"})
+        self.assertEqual(library.photos(3)[0]["cow"], "008034")
+        self.assertEqual(library.create_cow("9000")["id"], 21)
+        with library.connect() as db:
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_census_saves_every_cow_seen_new_ones_unnamed_and_only_once(self):
         daisy = self.cow("Daisy", [1])
@@ -192,7 +306,7 @@ class ApiTests(unittest.TestCase):
         # The untrained test network finds every image alike (0.99 and more): only near-exact views may match.
         self.client.patch(f"/api/models/{model['id']}", json={"threshold": 0.999})
         self.enterContext(patch.object(census, "MARGIN", 0.001))
-        self.client = TestClient(create_app(self.root / "library", pretrained=False, detector=TileDetector()))
+        self.client = local_client(create_app(self.root / "library", pretrained=False, detector=TileDetector()))
         y, x = np.mgrid[0:96, 0:96]
         # A textured stranger: a smooth gradient would be turned away as a blurry view.
         spots = ((x // 6 + y // 6) % 2 * 200).astype(np.int64)
@@ -218,8 +332,8 @@ class ApiTests(unittest.TestCase):
                          [("pair.png", "known", daisy["id"], 1), ("pair.png", "created", new_id, 1),
                           ("alone.png", "known", new_id, 0)])
         cows = self.client.get("/api/cows").json()
-        self.assertEqual([(cow["name"], cow["unnamed"], cow["photos"]) for cow in cows],
-                         [("Daisy", False, 2), (f"Sans numéro #{new_id}", True, 1)])
+        self.assertEqual([(cow["label"], cow["unnamed"], cow["photos"]) for cow in cows],
+                         [("8034 · Daisy", False, 2), (f"Sans numéro #{new_id}", True, 1)])
         [crop] = self.client.get(f"/api/cows/{new_id}/photos").json()
         self.assertEqual((crop["source"], crop["box"], crop["width"]), ("pair.png", [0, 0, 96, 96], 96))
 
@@ -238,7 +352,7 @@ class ApiTests(unittest.TestCase):
         self.cow("Daisy", [1])
         model = self.model()
         detector = LeftHalfDetector()
-        self.client = TestClient(create_app(self.root / "library", pretrained=False, detector=detector))
+        self.client = local_client(create_app(self.root / "library", pretrained=False, detector=detector))
         big = png(np.random.default_rng(5).integers(0, 255, (1000, 2000, 3)))
         stream = events(self.client.post("/api/census", data={"model_id": model["id"]},
                                          files=[("files", ("big.png", big, "image/png"))]))
@@ -285,7 +399,7 @@ class ApiTests(unittest.TestCase):
         self.cow("Daisy", [1])
         self.cow("Bella", [3])
         model = self.model()
-        self.client = TestClient(create_app(self.root / "library", pretrained=False, detector=TileDetector()))
+        self.client = local_client(create_app(self.root / "library", pretrained=False, detector=TileDetector()))
         pair = np.hstack([np.array(Image.open(BytesIO(photo(seed)))) for seed in (1, 3)])
 
         with BytesIO() as buffer:
@@ -297,7 +411,7 @@ class ApiTests(unittest.TestCase):
         cows = next(event for event in stream if event["type"] == "frame")["cows"]
         self.assertEqual([(cow["track"], cow["box"], cow["detected"]) for cow in cows],
                          [(1, [0, 0, 0.5, 1], True), (2, [0.5, 0, 1, 1], True)])
-        self.assertEqual([cow["matches"][0]["name"] for cow in cows], ["Daisy", "Bella"])
+        self.assertEqual([cow["matches"][0]["name"] for cow in cows], ["8034 · Daisy", "8035 · Bella"])
         self.assertTrue(all(cow["matches"][0]["score"] > 0.999 for cow in cows))
 
         writer = cv2.VideoWriter(str(self.root / "pair.avi"), cv2.VideoWriter_fourcc(*"MJPG"), 4, (192, 96))
@@ -315,7 +429,7 @@ class ApiTests(unittest.TestCase):
         self.cow("Daisy", [1])
         self.cow("Bella", [3])
         model = self.model()
-        self.client = TestClient(create_app(self.root / "library", pretrained=False, detector=SightedTileDetector()))
+        self.client = local_client(create_app(self.root / "library", pretrained=False, detector=SightedTileDetector()))
         pair, blank = BytesIO(), BytesIO()
         Image.fromarray(np.hstack([np.array(Image.open(BytesIO(photo(seed)))) for seed in (1, 3)])).save(pair, format="JPEG")
         Image.new("RGB", (192, 96)).save(blank, format="JPEG")
@@ -331,7 +445,8 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(seen[1]["cows"], [])
         self.assertEqual([[(cow["track"], cow["frames"], cow["matches"][0]["name"]) for cow in result["cows"]]
                           for result in (seen[0], seen[2])],
-                         [[(1, 1, "Daisy"), (2, 1, "Bella")], [(1, 2, "Daisy"), (2, 2, "Bella")]])
+                         [[(1, 1, "8034 · Daisy"), (2, 1, "8035 · Bella")],
+                          [(1, 2, "8034 · Daisy"), (2, 2, "8035 · Bella")]])
         self.assertEqual(seen[2]["cows"][1]["box"], [0.5, 0, 1, 1])
         self.assertEqual(send(BytesIO(b"not an image")).status_code, 400)
 
@@ -351,7 +466,7 @@ class ApiTests(unittest.TestCase):
         gallery = stream[-1]
         # Without the real detector the phone, like the server, takes the whole frame as one cow.
         self.assertIsNone(gallery["detector"])
-        self.assertEqual(sorted(gallery["names"].values()), ["Bella", "Daisy"])
+        self.assertEqual(sorted(gallery["names"].values()), ["8034 · Daisy", "8035 · Bella"])
         vectors = np.frombuffer(base64.b64decode(gallery["vectors"]), dtype="<f4").reshape(-1, gallery["dim"])
         self.assertEqual(vectors.shape, (2, 512))
 
@@ -378,18 +493,18 @@ class ApiTests(unittest.TestCase):
     def test_benchmark_names_known_cows_and_rejects_strangers_from_a_query_folder(self):
         y, x = np.mgrid[0:96, 0:96]
         gradient = np.stack([x * 2, y * 2, 255 - x * 2], axis=-1)
-        daisy = self.client.post("/api/cows", json={"name": "Daisy"}).json()
+        daisy = self.client.post("/api/cows", json={"number": "8034", "name": "Daisy"}).json()
         self.client.post(f"/api/cows/{daisy['id']}/media", files=[("files", ("d.png", png(gradient), "image/png"))])
         self.cow("Bella", [3])
         model = self.model()
         folder = self.root / "queries"
-        (folder / "daisy").mkdir(parents=True)
+        (folder / "8034").mkdir(parents=True)
         (folder / "stranger").mkdir()
         tweaked = gradient.copy()
         tweaked[0, 0] = [255, 0, 0]
-        (folder / "daisy" / "other-day.png").write_bytes(png(tweaked))
+        (folder / "8034" / "other-day.png").write_bytes(png(tweaked))
         # The herd photo itself is left out of its own query, as on the Test page.
-        (folder / "daisy" / "same.png").write_bytes(png(gradient))
+        (folder / "8034" / "same.png").write_bytes(png(gradient))
         (folder / "stranger" / "s.png").write_bytes(png(np.full((96, 96, 3), (120, 80, 40))))
 
         library = Library(self.root / "library")
@@ -420,7 +535,7 @@ class ApiTests(unittest.TestCase):
         cow = stream[3]["cows"][0]
         self.assertEqual(len(cow["embedding"]), 512)
         self.assertAlmostEqual(np.linalg.norm(cow["embedding"]), 1.0, places=3)
-        self.assertEqual([match["name"] for match in cow["matches"]], ["Daisy"])
+        self.assertEqual([match["name"] for match in cow["matches"]], ["8034 · Daisy"])
 
     def test_training_creates_a_child_model_with_held_out_metrics(self):
         self.cow("Daisy", [1, 2, 3])

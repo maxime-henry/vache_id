@@ -10,10 +10,18 @@ Every setting and metric has a **?** badge that explains it on hover (or tap on 
   comparison and embedding map.
   Or use **En direct** to film with a phone or webcam and see each cow boxed and named
   continuously. **Prendre une photo** freezes a frame and opens its analysis using the same
-  compute mode as the camera.
-- **Troupeau** (herd): build a library of cows from photos, clips or whole folders. These photos
-  are what new captures are matched against, so confirming an identity teaches the
-  system immediately, without retraining.
+  compute mode as the camera. Under a recognized cow, both modes show her date of birth and
+  the recorded milk exclusions. Offline, this is a cached copy: verify it before milking.
+- **Troupeau** (herd): manage cows by their unique, digits-only ear-tag number, with an optional
+  name. The register shows birth dates, photos and active milk exclusions, with **Sans numéro**
+  and **Lait à écarter** filters. Search by name or number, including from the top bar as
+  you scroll. Existing numeric identifiers keep their leading zeros; text-only identifiers
+  become optional names on records that still need a number. Open a cow's profile to enter
+  her date of birth and select one or more teats whose milk must stay out of the tank.
+  For example, select **ARD** (*arrière droit*)
+  on cow **8034** for **7 days**.
+  Today is day 1, and the displayed end date is included. Each teat has its own end date.
+  Merging duplicate cows keeps the later exclusion date for each teat.
 - **Modèles** (models): add pretrained networks, measure them on your herd and calibrate the match
   threshold from the score distributions.
 - **Entraînement** (training): fine-tune a model on your herd with live loss and held-out accuracy curves.
@@ -30,6 +38,11 @@ uv run vache-id
 Open [http://127.0.0.1:8765](http://127.0.0.1:8765) and keep the terminal open while
 you work. Use `--port` to pick another port and `--data` to store the library
 somewhere other than `data\library`.
+
+**Modèles** and **Entraînement** are only available from a loopback address such as
+`http://127.0.0.1:8765` on the PC running Vache ID. The deployed app and other devices on the
+local network can use existing models for identification and census, but cannot manage,
+calibrate or train them. Prepare the models on the PC before syncing the library to the server.
 
 ### On an iPhone
 
@@ -249,7 +262,7 @@ it opens directly as before.
 
 ## First run
 
-1. Open **Troupeau**. If no model is installed, choose **Installer DINOv2** right there. The
+1. Open **Troupeau → Recenser**. If no model is installed, choose **Installer DINOv2** there. The
    weights (about 88 MB) download once; DINOv2 separates coat patterns without training. The
    cow detector (Faster R-CNN MobileNetV3, about 74 MB) also downloads on first use. You can
    choose a different model in **Modèles**, or use **Ajouter une vache** to create a record and
@@ -264,19 +277,19 @@ it opens directly as before.
    from the full-resolution frame (up to 1280 px per crop), so 4K clips give sharper herd photos
    than 1080p ones, especially for cows far from the camera. In the
    report, choose **Numéroter les nouvelles vaches** to
-   jump to **À identifier** and enter each ear tag number. If a number already exists, confirm
+   jump to **Sans numéro** and enter each ear tag number. If a number already exists, confirm
    before merging the two records. On a cow's page, **Fusionner avec…** merges duplicates and
-   **Déplacer…** on a photo moves it to the right cow (or to a new cow without number). Name or
-   merge unnamed cows before training: a cow recorded twice teaches the model to tell it apart
+   **Déplacer…** on a photo moves it to the right cow (or to a new cow without number). Number or
+   merge those cows before training: a cow recorded twice teaches the model to tell it apart
    from itself.
 
-   On desktop, you can also **Importer un dossier** with one subfolder per cow. Folder names
-   become cow names:
+   On desktop, you can also **Importer un dossier** with one subfolder per cow. A digits-only
+   folder name is the ear-tag number; a text name creates a record to number later:
 
    ```text
    my-herd/
-     cow_012/  left.jpg  right.jpg  walk.mp4
-     cow_047/  ...
+     012/  left.jpg  right.jpg  walk.mp4
+     047/  ...
    ```
 
    Clips add about one frame per second (up to 30 per clip), with a progress line while each
@@ -385,8 +398,8 @@ coat pattern belongs to no real cow.
 uv run python -m vache_id.benchmark --queries data\samples\queries --threads 2
 ```
 
-The query folder has one subfolder per cow: a subfolder named like a herd cow holds photos or
-clips of that cow, any other subfolder a cow outside the herd. For each model it prints Rank-1,
+The query folder has one subfolder per cow: use her ear-tag number for a cow in the herd;
+any other subfolder represents a cow outside the herd. For each model it prints Rank-1,
 how many herd cows are named right or wrong, how many strangers are named (with 95% confidence
 intervals), and the lowest threshold that names at most 5% of the strangers; `--save-threshold`
 saves that threshold to each model, `--json report.json` keeps every query's result. On the

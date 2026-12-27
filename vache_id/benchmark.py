@@ -1,6 +1,6 @@
 """Open-set benchmark: how often a model names the right cow, and how often it names a cow that is not in the herd.
 
-Queries come from a folder with one subfolder per cow. A subfolder named like a herd cow holds photos or clips of
+Queries come from a folder with one subfolder per cow. A subfolder named with a herd cow's ear tag holds photos or clips of
 that cow; any other subfolder is a cow outside the herd, which should come out "unknown". Each clip is one query,
 decided like the Test page decides a followed cow: on the mean embedding of its good views.
 
@@ -134,7 +134,7 @@ def evaluate(model: dict, gallery: Gallery, queries: list[Query], vectors: list[
 
 def run(library: Library, engine: Engine, folder: Path, model_ids: list[str] | None = None,
         threshold: float | None = None, margin: float = MARGIN) -> dict:
-    names = {cow["name"].lower(): cow["id"] for cow in library.cows() if not cow.get("unnamed")}
+    names = {cow["number"]: cow["id"] for cow in library.cows() if cow["number"] is not None}
     queries, detect_ms = load_queries(folder, engine, names)
     if not queries:
         raise ValueError(f"Aucune photo ni vidéo dans {folder}.")
@@ -169,7 +169,7 @@ def _rate(hits: int, total: int, interval: tuple[float, float] | None) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(prog="vache-id-benchmark", description=__doc__.split("\n\n")[0])
     parser.add_argument("--queries", type=Path, required=True,
-                        help="Folder with one subfolder per cow; subfolders not named like a herd cow are strangers.")
+                        help="One subfolder per cow, named by ear tag; other subfolders are strangers.")
     parser.add_argument("--data", type=Path, default=Path(os.environ.get("VACHE_ID_DATA", "data/library")))
     parser.add_argument("--model", action="append", help="Model id to test (default: every model).")
     parser.add_argument("--threshold", type=float, help="Use this threshold instead of each model's saved one.")

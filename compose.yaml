@@ -4,6 +4,7 @@ services:
     image: ${VACHE_ID_IMAGE:?set by the GitHub release}
     restart: unless-stopped
     environment:
+      VACHE_ID_DEPLOYED: "1"
       VACHE_ID_PASSWORD: ${VACHE_ID_PASSWORD:?set VACHE_ID_PASSWORD in .env}
       VACHE_ID_WAKE_URL: ${WAKE_URL:-}
     volumes:

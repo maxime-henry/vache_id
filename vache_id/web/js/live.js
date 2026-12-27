@@ -1,7 +1,8 @@
 import {
   DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, busy, button, cowColor, date, decide, empty, h, ndjson, photoUrl,
-  progress, put, refresh, score, segmented, store, tip, toast, waiting } from "./core.js";
+  localTools, progress, put, refresh, score, segmented, store, tip, toast, waiting } from "./core.js";
 import { COMPUTE_KEY, DEVICE_LABEL, HERE, openLocal, preferredCompute, release } from "./ondevice.js";
+import { cowProfileSummary } from "./cow-profile.js";
 
 // Frames are shrunk before upload: plenty for the detector, light on Wi-Fi.
 const MAX_SIDE = 720;
@@ -59,7 +60,7 @@ export default function liveView(root, modelParam, onCapture) {
 
   root.append(content);
 
-  const model = () => store.models.find((item) => item.id === state.modelId);
+  const model = () => store.modelOptions.find((item) => item.id === state.modelId);
   const threshold = () => model()?.threshold ?? FALLBACK_THRESHOLD;
   const outcome = (cow) => decide(cow.matches, threshold(), DEFAULT_MARGIN);
 
@@ -77,11 +78,11 @@ export default function liveView(root, modelParam, onCapture) {
         renderToolbar();
         if (state.running) reset();
       },
-    }, store.models.map((item) => h("option", { value: item.id, selected: item.id === state.modelId }, item.name)));
+    }, store.modelOptions.map((item) => h("option", { value: item.id, selected: item.id === state.modelId }, item.name)));
     put(toolbar,
       h("label", { class: "field grow live-model" },
         h("span", { class: "field-label" }, "Modèle",
-          tip("Le réseau qui reconnaît les vaches. Le direct utilise son threshold enregistré (à régler dans le mode Photo ou vidéo, ou dans Modèles) et une marge de ",
+          tip("Le réseau qui reconnaît les vaches. Le direct utilise son threshold enregistré et une marge de ",
             DEFAULT_MARGIN.toFixed(2), " : une vache n'est nommée que si son score atteint le threshold et devance la deuxième d'au moins la marge. Changer de modèle remet le suivi à zéro."),
           h("span", { class: "muted" }, ` · threshold ${threshold().toFixed(2)}${current?.threshold != null ? "" : " (par défaut)"}`)),
         select),
@@ -200,7 +201,8 @@ export default function liveView(root, modelParam, onCapture) {
             h("strong", {}, label(cow)),
             h("span", { class: "caption" },
               `Vache ${cow.track} · ${score(best?.score)} · ${cow.frames} ${cow.frames === 1 ? "image" : "images"}`,
-              visible ? (cow.weakness ? ` · ${cow.weakness}` : "") : " · hors champ")));
+              visible ? (cow.weakness ? ` · ${cow.weakness}` : "") : " · hors champ"),
+            result === "known" ? cowProfileSummary(best.cow_id, { compact: true }) : null));
       }));
   }
 
@@ -472,12 +474,13 @@ export default function liveView(root, modelParam, onCapture) {
           TOUCH ? " (Safari : Afficher les détails → visiter ce site web)." : "."),
         h("p", { class: "caption" }, "En attendant, le mode Photo ou vidéo peut analyser un fichier filmé avec l'appareil photo.")));
     }
-    if (!store.models.length) {
-      return put(content, empty("Aucun modèle", "Ajoutez un modèle pré-entraîné pour reconnaître les vaches en direct.",
-        h("a", { class: "button primary", href: "#/models" }, "Ajouter un modèle")));
+    if (!store.modelOptions.length) {
+      return put(content, empty("Aucun modèle", localTools() ? "Ajoutez un modèle pré-entraîné pour reconnaître les vaches en direct."
+        : "Aucun modèle disponible pour la reconnaissance en direct.",
+      localTools() ? h("a", { class: "button primary", href: "#/models" }, "Ajouter un modèle") : null));
     }
-    state.modelId = [modelParam, state.modelId, store.status?.default_model, store.models.at(-1)?.id]
-      .find((id) => store.models.some((item) => item.id === id));
+    state.modelId = [modelParam, state.modelId, store.status?.default_model, store.modelOptions.at(-1)?.id]
+      .find((id) => store.modelOptions.some((item) => item.id === id));
     renderToolbar();
     renderControls();
     renderList();
@@ -492,9 +495,11 @@ export default function liveView(root, modelParam, onCapture) {
 
   document.addEventListener("visibilitychange", onVisibility);
   let disposed = false;
-  refresh("models", "status").then(() => { if (!disposed) render(); })
+  refresh("modelOptions", "status").then(() => { if (!disposed) render(); })
     .catch((error) => { if (!disposed) toast(error.message, "error"); })
     .finally(() => initial.remove());
+  refresh("cows").then(() => { if (!disposed) renderList(); })
+    .catch((error) => { if (!disposed) toast(error.message, "error"); });
   return () => {
     disposed = true;
     document.removeEventListener("visibilitychange", onVisibility);

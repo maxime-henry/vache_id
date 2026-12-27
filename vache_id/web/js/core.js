@@ -48,16 +48,30 @@ export function decide(matches, threshold, margin) {
   return second && best.score - second.score < margin ? "unsure" : "known";
 }
 
-// Give a cow its name (its ear tag number). When another cow already has that name, both are the same cow
-// recorded twice: once confirmed they become one. Resolves to the named cow, or null if the user backs out.
-export async function nameCow(cow, name) {
+export const cowLabel = (cow) => cow.label ?? cow.name;
+export const isCowNumber = (value) => /^[0-9]{1,80}$/.test(value);
+
+function cachedCow(cow) {
+  if (Object.hasOwn(cow, "number")) return cow;
+  // A phone can still have a pre-migration herd list in its offline cache.
+  const number = !cow.unnamed && isCowNumber(cow.name) ? cow.name : null;
+  const name = !cow.unnamed && number === null ? cow.name : null;
+  return { ...cow, number, name, unnamed: number === null,
+    label: `${number ?? `Sans numéro #${cow.id}`}${name ? ` · ${name}` : ""}` };
+}
+
+export function cowNumberInput(props) {
+  return h("input", { inputMode: "numeric", pattern: "[0-9]+", maxLength: 80, placeholder: "N° de boucle", ...props });
+}
+
+// Merge records with the same tag only after the operator confirms they are the same cow.
+export async function numberCow(cow, number) {
   try {
-    return await api(`/cows/${cow.id}`, { method: "PATCH", body: { name } });
+    return await api(`/cows/${cow.id}`, { method: "PATCH", body: { number } });
   } catch (error) {
     if (error.status !== 409) throw error;
-    const taken = name.trim();
-    if (!confirm(`« ${taken} » existe déjà dans le troupeau. Est-ce la même vache ?\n\nOK réunit les photos de ${cow.name} avec celles de « ${taken} ».`)) return null;
-    return api(`/cows/${cow.id}`, { method: "PATCH", body: { name, merge: true } });
+    if (!confirm(`Le numéro « ${number} » est déjà attribué. Est-ce la même vache ?\n\nOK réunit la fiche de ${cowLabel(cow)} avec celle de « ${number} ».`)) return null;
+    return api(`/cows/${cow.id}`, { method: "PATCH", body: { number, merge: true } });
   }
 }
 
@@ -187,6 +201,7 @@ export const store = {
   status: null,
   cows: [],
   models: [],
+  modelOptions: [],
   job: null,
   // The server is off or out of reach: the app runs on kept copies (see sw.js).
   offline: false,
@@ -200,9 +215,11 @@ export const store = {
   },
 };
 
+export const localTools = () => store.status?.local_tools === true && !store.offline;
+
 export async function refresh(...keys) {
-  const values = await Promise.all(keys.map((key) => api(`/${key}`)));
-  keys.forEach((key, index) => { store[key] = values[index]; });
+  const values = await Promise.all(keys.map((key) => api(key === "modelOptions" ? "/model-options" : `/${key}`)));
+  keys.forEach((key, index) => { store[key] = key === "cows" ? values[index].map(cachedCow) : values[index]; });
   store.emit();
 }
 

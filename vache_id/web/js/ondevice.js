@@ -3,7 +3,7 @@
 // only hands over the exported models, downloaded once and kept in the phone's cache, and the herd's embeddings.
 // select() and weakness() mirror vache_id/detection.py, Tracker mirrors vache_id/tracking.py and matches() mirrors
 // server._matches: keep them in step. Their thresholds come from the server with the gallery.
-import { TOUCH, failure, ndjson, store } from "./core.js";
+import { TOUCH, cowLabel, failure, ndjson, store } from "./core.js";
 
 export const COMPUTE_KEY = "vache-id-live-compute";
 export const preferredCompute = () => localStorage.getItem(COMPUTE_KEY) ?? (navigator.gpu ? "device" : "server");
@@ -70,8 +70,8 @@ async function prune(current) {
   const cache = await cacheStore();
   if (!cache) return;
   const latest = new Map(current.map((url) => new URL(url, location.href)).map((url) => [url.pathname, url.search]));
-  const models = new Set(store.models.map((model) => `${MODELS_PATH}${model.id}`));
-  const galleries = new Set(store.models.map((model) => `${GALLERY_PATH}${model.id}`));
+  const models = new Set(store.modelOptions.map((model) => `${MODELS_PATH}${model.id}`));
+  const galleries = new Set(store.modelOptions.map((model) => `${GALLERY_PATH}${model.id}`));
   for (const request of await cache.keys()) {
     const url = new URL(request.url);
     const stale = latest.has(url.pathname)
@@ -125,7 +125,9 @@ export async function openLocal(modelId, onStep, { preferKept = false, active = 
   }
   if (!active()) return null;
   if (!gallery) throw new Error(`Aucun troupeau enregistré sur ${HERE} pour ce modèle : lancez une analyse sur l'appareil avec le serveur allumé.`);
-  const local = await prepare(gallery, onStep, active);
+  // The register can know newer tags or names than a gallery kept for its embeddings.
+  const names = { ...gallery.names, ...Object.fromEntries(store.cows.map((cow) => [cow.id, cowLabel(cow)])) };
+  const local = await prepare({ ...gallery, names }, onStep, active);
   return local && active() ? { local, kept: gallery.kept_at } : null;
 }
 

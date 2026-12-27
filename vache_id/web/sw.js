@@ -11,7 +11,7 @@ const TIMEOUT_MS = 6000;
 // After a failure, go straight to the kept copies for a while instead of waiting on the network for each file.
 const OFFLINE_MS = 30000;
 // API answers kept for offline use: the latest of each.
-const KEPT_API = new Set(["/api/status", "/api/models", "/api/cows"]);
+const KEPT_API = new Set(["/api/status", "/api/model-options", "/api/cows"]);
 // Never change under the same address: once kept, never fetched again.
 const IMMUTABLE = [/^\/api\/ondevice\/runtime\//, /^\/api\/photos\/\d+\/image$/];
 
@@ -24,7 +24,7 @@ self.addEventListener("install", (event) => {
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(caches.open(CACHE).then((cache) => cache.delete("/api/models")).then(() => self.clients.claim()));
 });
 
 async function network(request) {
@@ -99,7 +99,7 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   // "no-store" asks the server itself, e.g. to check whether it is back.
   if (request.method !== "GET" || url.origin !== location.origin || request.cache === "no-store") return;
-  if (request.mode === "navigate") return event.respondWith(page(event));
+  if (request.mode === "navigate" && !url.pathname.startsWith("/api/")) return event.respondWith(page(event));
   if (IMMUTABLE.some((pattern) => pattern.test(url.pathname))) {
     if (url.pathname.startsWith("/api/photos/") && url.searchParams.get("thumbnail") !== "true") return;
     return event.respondWith(forever(event, request));

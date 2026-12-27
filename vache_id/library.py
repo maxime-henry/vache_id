@@ -11,12 +11,16 @@ from PIL import Image
 
 from vache_id.media import fingerprint
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS cows (
+COW_TABLE = """(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT UNIQUE COLLATE NOCASE,
-    created_at TEXT NOT NULL
-);
+    number TEXT UNIQUE CHECK (number IS NULL OR (length(number) BETWEEN 1 AND 80 AND number NOT GLOB '*[^0-9]*')),
+    name TEXT,
+    created_at TEXT NOT NULL,
+    birth_date TEXT,
+    milk_exclusions TEXT NOT NULL DEFAULT '{}'
+)"""
+SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS cows {COW_TABLE};
 CREATE TABLE IF NOT EXISTS photos (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     cow_id INTEGER NOT NULL REFERENCES cows(id) ON DELETE CASCADE,
@@ -46,26 +50,12 @@ CREATE TABLE IF NOT EXISTS embeddings (
 );
 CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
-# Cows found by a census or a test before anyone gave them their number: their name stays NULL in the database.
 UNNAMED = "Sans numéro #"
+NUMBER_LABEL = f"COALESCE(c.number, '{UNNAMED}' || c.id)"
+COW_LABEL = f"{NUMBER_LABEL} || COALESCE(' · ' || c.name, '')"
 COW_COLUMNS = f"""
-    c.id, COALESCE(c.name, '{UNNAMED}' || c.id) AS name, c.name IS NULL AS unnamed, c.created_at,
-    COUNT(p.id) AS photos, MIN(p.id) AS cover_id
-"""
-# Databases created before unnamed cows: rebuild the table without NOT NULL (SQLite cannot drop it in place).
-NULLABLE_NAMES = """
-PRAGMA foreign_keys = OFF;
-BEGIN;
-CREATE TABLE cows_nullable (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT UNIQUE COLLATE NOCASE,
-    created_at TEXT NOT NULL
-);
-INSERT INTO cows_nullable (id, name, created_at) SELECT id, name, created_at FROM cows;
-DROP TABLE cows;
-ALTER TABLE cows_nullable RENAME TO cows;
-COMMIT;
-PRAGMA foreign_keys = ON;
+    c.id, c.number, c.name, {COW_LABEL} AS label, c.number IS NULL AS unnamed, c.created_at,
+    c.birth_date, c.milk_exclusions, COUNT(p.id) AS photos, MIN(p.id) AS cover_id
 """
 
 
@@ -85,11 +75,15 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def _clean_name(name: str) -> str:
-    name = " ".join(name.split())
-    if not name:
-        raise LibraryError("Saisissez un nom.")
-    return name
+def _clean_number(number: str) -> str:
+    number = number.strip()
+    if not number or len(number) > 80 or not number.isascii() or not number.isdecimal():
+        raise LibraryError("Le numéro de boucle doit contenir uniquement des chiffres.")
+    return number
+
+
+def _clean_name(name: str | None) -> str | None:
+    return (" ".join(name.split()) or None) if name is not None else None
 
 
 class Library:
@@ -104,10 +98,33 @@ class Library:
             db.executescript(SCHEMA)
             if "box" not in {row["name"] for row in db.execute("PRAGMA table_info(photos)")}:
                 db.execute("ALTER TABLE photos ADD COLUMN box TEXT")
-            nullable = all(not row["notnull"] for row in db.execute("PRAGMA table_info(cows)") if row["name"] == "name")
-        if not nullable:
-            with closing(sqlite3.connect(self.path, timeout=30)) as db:
-                db.executescript(NULLABLE_NAMES)
+        self._migrate_cows()
+
+    def _migrate_cows(self) -> None:
+        with self.connect() as db:
+            # Rebuild to drop the UNIQUE constraint on names without affecting photo/embedding foreign keys.
+            db.execute("PRAGMA foreign_keys = OFF")
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(cows)")}
+            if "number" in columns:
+                return
+            db.execute(f"CREATE TABLE cows_with_numbers {COW_TABLE}")
+            numeric = "length(name) BETWEEN 1 AND 80 AND name NOT GLOB '*[^0-9]*'"
+            birth = "birth_date" if "birth_date" in columns else "NULL"
+            exclusions = "milk_exclusions" if "milk_exclusions" in columns else "'{}'"
+            db.execute(f"""
+                INSERT INTO cows_with_numbers (id, number, name, created_at, birth_date, milk_exclusions)
+                SELECT id, CASE WHEN {numeric} THEN name END,
+                       CASE WHEN {numeric} THEN NULL ELSE name END, created_at, {birth}, {exclusions}
+                FROM cows
+            """)
+            db.execute("UPDATE sqlite_sequence SET name = 'cows_with_numbers' WHERE name = 'cows' "
+                       "AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'cows_with_numbers')")
+            db.execute("UPDATE sqlite_sequence SET seq = MAX(seq, COALESCE("
+                       "(SELECT seq FROM sqlite_sequence WHERE name = 'cows'), seq)) "
+                       "WHERE name = 'cows_with_numbers'")
+            db.execute("DROP TABLE cows")
+            db.execute("ALTER TABLE cows_with_numbers RENAME TO cows")
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -119,14 +136,14 @@ class Library:
 
     @staticmethod
     def _cow(row: sqlite3.Row) -> dict:
-        return {**dict(row), "unnamed": bool(row["unnamed"])}
+        return {**dict(row), "unnamed": bool(row["unnamed"]), "milk_exclusions": json.loads(row["milk_exclusions"])}
 
     def cows(self) -> list[dict]:
-        """Named cows by name, then the unnamed ones, newest first."""
+        """Numbered cows by tag, then cows awaiting a tag, newest first."""
         with self.connect() as db:
             rows = db.execute(f"""
                 SELECT {COW_COLUMNS} FROM cows c LEFT JOIN photos p ON p.cow_id = c.id
-                GROUP BY c.id ORDER BY c.name IS NULL, c.name COLLATE NOCASE, c.id DESC
+                GROUP BY c.id ORDER BY c.number IS NULL, length(c.number), c.number, c.id DESC
             """)
             return [self._cow(row) for row in rows]
 
@@ -139,32 +156,50 @@ class Library:
             raise NotFound("Cette vache n'existe plus.")
         return self._cow(row)
 
-    def create_cow(self, name: str | None) -> dict:
-        """A cow with its name (ear tag number), or an unnamed one when `name` is None."""
-        name = None if name is None else _clean_name(name)
-        try:
-            with self.connect() as db:
-                cow_id = db.execute(
-                    "INSERT INTO cows (name, created_at) VALUES (?, ?)", (name, _now())
-                ).lastrowid
-        except sqlite3.IntegrityError as error:
-            raise Conflict(f"Une vache nommée '{name}' existe déjà.") from error
+    def create_cow(self, number: str | None, name: str | None = None) -> dict:
+        number = _clean_number(number) if number is not None else None
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if number is not None and db.execute("SELECT 1 FROM cows WHERE number = ?", (number,)).fetchone():
+                raise Conflict(f"Le numéro de boucle « {number} » est déjà attribué.")
+            cow_id = db.execute(
+                "INSERT INTO cows (number, name, created_at) VALUES (?, ?, ?)", (number, _clean_name(name), _now())
+            ).lastrowid
         return self.cow(cow_id)
 
-    def rename_cow(self, cow_id: int, name: str, merge: bool = False) -> dict:
-        """Name a cow. When another cow already has the name, `merge` makes them one cow under that name."""
-        name = _clean_name(name)
+    def number_cow(self, cow_id: int, number: str, merge: bool = False) -> dict:
+        """Assign a tag; a confirmed collision merges the cows under that tag."""
+        number = _clean_number(number)
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM cows WHERE id = ?", (cow_id,)).fetchone() is None:
                 raise NotFound("Cette vache n'existe plus.")
-            other = db.execute("SELECT id FROM cows WHERE name = ? AND id != ?", (name, cow_id)).fetchone()
+            other = db.execute("SELECT id FROM cows WHERE number = ? AND id != ?", (number, cow_id)).fetchone()
             if other is None:
-                db.execute("UPDATE cows SET name = ? WHERE id = ?", (name, cow_id))
+                db.execute("UPDATE cows SET number = ? WHERE id = ?", (number, cow_id))
             elif merge:
                 self._merge(db, cow_id, other[0])
                 cow_id = other[0]
             else:
-                raise Conflict(f"Une vache nommée '{name}' existe déjà.")
+                raise Conflict(f"Le numéro de boucle « {number} » est déjà attribué.")
+        return self.cow(cow_id)
+
+    def update_cow_profile(self, cow_id: int, *, name: str | None, birth_date: str | None,
+                           fields: set[str], milk_exclusions: dict[str, str | None]) -> dict:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT name, birth_date, milk_exclusions FROM cows WHERE id = ?", (cow_id,)).fetchone()
+            if row is None:
+                raise NotFound("Cette vache n'existe plus.")
+            exclusions = json.loads(row["milk_exclusions"])
+            for teat, end in milk_exclusions.items():
+                if end is None:
+                    exclusions.pop(teat, None)
+                else:
+                    exclusions[teat] = end
+            db.execute("UPDATE cows SET name = ?, birth_date = ?, milk_exclusions = ? WHERE id = ?",
+                       (_clean_name(name) if "name" in fields else row["name"],
+                        birth_date if "birth_date" in fields else row["birth_date"], json.dumps(exclusions), cow_id))
         return self.cow(cow_id)
 
     def merge_cows(self, cow_id: int, into: int) -> dict:
@@ -172,6 +207,7 @@ class Library:
         if cow_id == into:
             raise LibraryError("Choisissez une autre vache.")
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT COUNT(*) FROM cows WHERE id IN (?, ?)", (cow_id, into)).fetchone()[0] != 2:
                 raise NotFound("Cette vache n'existe plus.")
             self._merge(db, cow_id, into)
@@ -179,11 +215,15 @@ class Library:
 
     @staticmethod
     def _merge(db: sqlite3.Connection, cow_id: int, into: int) -> None:
-        # An unnamed cow merged with a named one takes its name, whichever way round the merge goes.
-        name = db.execute("SELECT name FROM cows WHERE id = ?", (cow_id,)).fetchone()[0]
+        source = db.execute("SELECT number, name, birth_date, milk_exclusions FROM cows WHERE id = ?", (cow_id,)).fetchone()
+        exclusions = json.loads(db.execute("SELECT milk_exclusions FROM cows WHERE id = ?", (into,)).fetchone()[0])
+        for teat, end in json.loads(source["milk_exclusions"]).items():
+            exclusions[teat] = max(end, exclusions.get(teat, end))
         db.execute("UPDATE photos SET cow_id = ? WHERE cow_id = ?", (into, cow_id))
         db.execute("DELETE FROM cows WHERE id = ?", (cow_id,))
-        db.execute("UPDATE cows SET name = COALESCE(name, ?) WHERE id = ?", (name, into))
+        db.execute("UPDATE cows SET number = COALESCE(number, ?), name = COALESCE(name, ?), birth_date = COALESCE(birth_date, ?), "
+                   "milk_exclusions = ? WHERE id = ?",
+                   (source["number"], source["name"], source["birth_date"], json.dumps(exclusions), into))
 
     def delete_cow(self, cow_id: int) -> None:
         with self.connect() as db:
@@ -195,7 +235,7 @@ class Library:
 
     def photos(self, cow_id: int | None = None) -> list[dict]:
         query = f"""
-            SELECT p.id, p.cow_id, COALESCE(c.name, '{UNNAMED}' || c.id) AS cow, p.fingerprint, p.width, p.height, p.source, p.created_at, p.box
+            SELECT p.id, p.cow_id, {COW_LABEL} AS cow, p.fingerprint, p.width, p.height, p.source, p.created_at, p.box
             FROM photos p JOIN cows c ON c.id = p.cow_id
         """
         with self.connect() as db:
