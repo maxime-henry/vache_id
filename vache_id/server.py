@@ -6,7 +6,9 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import socket
+import tempfile
 import threading
 import time
 from base64 import b64encode
@@ -27,6 +29,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -47,6 +50,9 @@ from vache_id.training import ACTIVE, Job, TrainingSettings, describe_split, pre
 logger = logging.getLogger(__name__)
 WEB = Path(__file__).with_name("web")
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+# Clips are spooled to disk, not held in memory: original iPhone clips (4K, re-encoded by Safari) run to several
+# hundred Mo.
+MAX_SPOOLED_BYTES = 2 * 1024 * 1024 * 1024
 ENROLL_FRAMES = 30
 RECOGNITION_FRAMES = 20
 TOP_MATCHES = 5
@@ -249,6 +255,44 @@ async def _read(upload: UploadFile, limit: int = MAX_UPLOAD_BYTES) -> bytes:
     return bytes(contents)
 
 
+async def _spool(upload: UploadFile, path: Path, limit: int) -> None:
+    size = 0
+    with path.open("wb") as target:
+        while chunk := await upload.read(1024 * 1024):
+            size += len(chunk)
+            if size > limit:
+                raise HTTPException(413, f"'{upload.filename}' dépasse {limit // (1024 * 1024)} Mo.")
+            await run_in_threadpool(target.write, chunk)
+
+
+async def _spool_all(files: list[UploadFile]) -> tuple[Path, list[tuple[str, Path]]]:
+    """Copy the uploads into a new temporary folder, which the caller removes: (folder, [(filename, path)])."""
+    folder = Path(tempfile.mkdtemp(prefix="vache-id-upload-"))
+    try:
+        uploads = []
+        for number, upload in enumerate(files):
+            name = upload.filename or "capture"
+            path = folder / f"{number}{Path(name).suffix.lower()}"
+            await _spool(upload, path, MAX_SPOOLED_BYTES)
+            uploads.append((name, path))
+        return folder, uploads
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
+def _streamed(lines: Iterator[str], folder: Path) -> StreamingResponse:
+    """NDJSON progress that removes the spooled uploads once done, even if the client left before it started."""
+    def stream() -> Iterator[str]:
+        try:
+            yield from lines
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"},
+                             background=BackgroundTask(shutil.rmtree, folder, ignore_errors=True))
+
+
 def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | None = None,
                password: str | None = None, wake_url: str | None = None) -> FastAPI:
     """`detector` finds the cows in each image; without pretrained weights none is used and images stay whole.
@@ -391,7 +435,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
     def cow_photos(cow_id: int) -> list[dict]:
         return library.photos(cow_id)
 
-    def ingest(cow_id: int, filename: str, contents: bytes) -> Iterator[int]:
+    def ingest(cow_id: int, filename: str, contents: bytes | Path) -> Iterator[int]:
         """Store the photo, or about one frame per second of the clip, yielding how many images were read so far.
         Returns what happened to the file."""
         added, duplicates = [], 0
@@ -438,7 +482,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                 results.append(await run_in_threadpool(drain, ingest(cow_id, upload.filename or "upload", contents)))
             return ingested(results)
         # Streamed, the files are all read first: the app sends clips one at a time.
-        uploads = [(upload.filename or "upload", await _read(upload)) for upload in files]
+        folder, uploads = await _spool_all(files)
 
         def progress() -> Iterator[str]:
             results = []
@@ -454,7 +498,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                                  "frames": frames})
             yield _line({"type": "done", **ingested(results)})
 
-        return StreamingResponse(progress(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+        return _streamed(progress(), folder)
 
     @app.patch("/api/photos/{photo_id}", status_code=204)
     def move_photo(photo_id: int, body: PhotoPatch) -> Response:
@@ -598,8 +642,8 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
         suffix = Path(file.filename or "").suffix.lower()
         if suffix not in PHOTO_TYPES + VIDEO_TYPES:
             raise HTTPException(415, "Utilisez une photo JPG, PNG, WEBP ou BMP, ou une vidéo MP4, MOV, M4V ou AVI.")
-        contents = await _read(file)
         model = library.model(model_id)
+        folder, [(_, contents)] = await _spool_all([file])
         filename = file.filename or "capture"
 
         def stream() -> Iterator[str]:
@@ -668,7 +712,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                 logger.warning("Recognition failed: %s", error)
                 yield _line({"type": "error", "message": str(error)})
 
-        return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+        return _streamed(stream(), folder)
 
     def settle(track: Track, views: Views, needed: int, gallery: Gallery, names: dict[int, str],
                threshold: float) -> tuple[dict, Gallery]:
@@ -710,13 +754,12 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
     @app.post("/api/census")
     async def census(files: list[UploadFile], model_id: str = Form(...)) -> StreamingResponse:
         """Film or photograph the herd: every cow seen is saved, to its herd cow or as a new unnamed cow."""
-        uploads = []
         for upload in files:
             name = upload.filename or "capture"
             if Path(name).suffix.lower() not in PHOTO_TYPES + VIDEO_TYPES:
                 raise HTTPException(415, f"'{name}' n'est ni une photo (JPG, PNG, WEBP, BMP) ni une vidéo (MP4, MOV, M4V, AVI).")
-            uploads.append((name, await _read(upload)))
         model = library.model(model_id)
+        folder, uploads = await _spool_all(files)
 
         def stream() -> Iterator[str]:
             try:
@@ -756,7 +799,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                 logger.warning("Census failed: %s", error)
                 yield _line({"type": "error", "message": str(error)})
 
-        return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+        return _streamed(stream(), folder)
 
     live: dict[str, LiveSession] = {}
     live_lock = threading.Lock()

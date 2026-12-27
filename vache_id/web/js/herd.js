@@ -1,6 +1,6 @@
 import {
-  MEDIA_PATTERN, TOUCH, api, busy, button, dropTarget, empty, filePicker, h, hero, nameCow, ndjson, photoUrl, progress,
-  refresh, score, store, tip, toast, put, waiting } from "./core.js";
+  MEDIA_PATTERN, TOUCH, api, busy, button, dropTarget, empty, filePicker, h, hero, keepAwake, nameCow, ndjson, photoUrl,
+  progress, refresh, score, store, tip, toast, put, waiting } from "./core.js";
 
 const UPLOAD_CHUNK = 8;
 // A cow with fewer photos is flagged by the herd check: one side, the other side and the head at least.
@@ -16,28 +16,36 @@ const suspicious = new Map();
 const plural = (count, one, many) => `${count} ${count === 1 ? one : many}`;
 const isClip = (file) => /\.(mp4|mov|m4v|avi)$/i.test(file.name);
 
-// Photos go by batches; a clip goes alone, and the server tells how many of its images it has read (one a second,
-// each searched for the cow), reported to onProgress(files done, detail).
+// Photos go by batches; a clip goes alone, and the upload then the server tell how far it is (the server reads one
+// image a second, each searched for the cow), reported to onProgress(files done, detail).
 async function upload(cowId, files, onProgress) {
   const totals = { added: 0, duplicates: 0, failed: [] };
-  for (let start = 0; start < files.length;) {
-    const batch = [files[start]];
-    while (!isClip(batch[0]) && batch.length < UPLOAD_CHUNK && start + batch.length < files.length && !isClip(files[start + batch.length])) {
-      batch.push(files[start + batch.length]);
+  const release = keepAwake();
+  try {
+    for (let start = 0; start < files.length;) {
+      const batch = [files[start]];
+      while (!isClip(batch[0]) && batch.length < UPLOAD_CHUNK && start + batch.length < files.length && !isClip(files[start + batch.length])) {
+        batch.push(files[start + batch.length]);
+      }
+      const form = new FormData();
+      for (const file of batch) form.append("files", file);
+      const onUpload = (sent) => {
+        if (isClip(batch[0]) && sent < 1) onProgress(start, `Envoi de ${batch[0].name} · ${Math.round(sent * 100)} %`);
+      };
+      let result = null;
+      for await (const event of ndjson(`/cows/${cowId}/media?stream=true`, form, { onUpload })) {
+        if (event.type === "done") result = event;
+        else if (isClip(batch[0])) onProgress(start, `${event.file} · ${plural(event.frames, "image lue", "images lues")}`);
+      }
+      if (!result) throw new Error("La connexion a été coupée avant la fin de l'ajout.");
+      totals.added += result.added;
+      totals.duplicates += result.duplicates;
+      totals.failed.push(...result.files.filter((item) => item.error));
+      start += batch.length;
+      onProgress(start);
     }
-    const form = new FormData();
-    for (const file of batch) form.append("files", file);
-    let result = null;
-    for await (const event of ndjson(`/cows/${cowId}/media?stream=true`, form)) {
-      if (event.type === "done") result = event;
-      else if (isClip(batch[0])) onProgress(start, `${event.file} · ${plural(event.frames, "image lue", "images lues")}`);
-    }
-    if (!result) throw new Error("La connexion a été coupée avant la fin de l'ajout.");
-    totals.added += result.added;
-    totals.duplicates += result.duplicates;
-    totals.failed.push(...result.files.filter((item) => item.error));
-    start += batch.length;
-    onProgress(start);
+  } finally {
+    release();
   }
   return totals;
 }
@@ -252,34 +260,66 @@ function listView(root) {
 
   // Film the herd (or photograph it): the server follows every cow and saves its best views, to the herd cow it
   // clearly is or to a new cow without number. Mistakes are fixed afterwards by naming, merging or moving photos.
-  async function census(files) {
+  // Files go one at a time: a phone can follow each upload, and a lost connection costs only the file being sent
+  // (the census can resume from it). A cow saved from one file is already in the herd for the next.
+  function census(files) {
     if (lastCensus && !lastCensus.done) return toast("Un recensement est déjà en cours.", "error");
     if (loadingModels) return toast("Attendez la fin de la vérification du modèle.", "error");
     if (modelError) return toast("Réessayez de vérifier les modèles avant de déposer des fichiers.", "error");
     const model = defaultModel();
     if (!model) return toast("Installez d'abord DINOv2 ou ajoutez un modèle dans l'onglet Modèles.", "error");
-    const form = new FormData();
-    for (const file of files) form.append("files", file);
-    form.append("model_id", model.id);
-    const run = lastCensus = { model, files: files.length, cows: [], unreadable: [], stage: null, done: false, error: null };
+    lastCensus = { model, files: files.length, pending: [...files], cows: [], unreadable: [], stage: null,
+      done: false, error: null };
+    return analyse(lastCensus);
+  }
+
+  async function analyse(run) {
+    run.done = false;
+    run.error = null;
     censusView?.update();
+    const release = keepAwake();
     try {
-      let finished = false;
-      for await (const event of ndjson("/census", form)) {
-        if (["locating", "indexing", "reading"].includes(event.type)) {
-          run.stage = event;
+      while (run.pending.length) {
+        const file = run.pending[0];
+        const number = run.files - run.pending.length + 1;
+        run.stage = { type: "sending", file: file.name, number, sent: 0 };
+        censusView?.stage();
+        const form = new FormData();
+        form.append("files", file);
+        form.append("model_id", run.model.id);
+        const onUpload = (sent) => {
+          if (run.stage?.type !== "sending") return;
+          run.stage.sent = sent;
           censusView?.stage();
-          continue;
+        };
+        let finished = false;
+        try {
+          for await (const event of ndjson("/census", form, { onUpload })) {
+            if (["locating", "indexing", "reading"].includes(event.type)) {
+              run.stage = { ...event, number };
+              censusView?.stage();
+              continue;
+            }
+            if (event.type === "cow") run.cows.push(event);
+            else if (event.type === "unreadable") run.unreadable.push(event);
+            else if (event.type === "done") finished = true;
+            censusView?.update();
+          }
+        } catch (error) {
+          // A file the server turns away (too big, wrong type) is skipped; anything else stops the census.
+          if (![413, 415].includes(error.status)) throw error;
+          run.unreadable.push({ file: file.name, message: error.message });
+          finished = true;
         }
-        if (event.type === "cow") run.cows.push(event);
-        else if (event.type === "unreadable") run.unreadable.push(event);
-        else if (event.type === "done") finished = true;
-        censusView?.update();
+        if (!finished) throw Object.assign(new Error("La connexion a été coupée avant la fin de l'analyse."), { network: true });
+        run.pending.shift();
       }
-      if (!finished) throw new Error("La connexion a été coupée avant la fin du recensement. Les vaches déjà affichées sont enregistrées ; relancez-le pour les autres.");
     } catch (error) {
-      run.error = error.message;
+      run.error = error.network && run.pending.length
+        ? `${error.message} Les vaches déjà affichées sont enregistrées ; reprenez pour ${run.pending.length === 1 ? "le fichier restant" : `les ${run.pending.length} fichiers restants`}.`
+        : error.message;
     } finally {
+      release();
       run.stage = { type: "refreshing" };
       censusView?.stage();
       try {
@@ -303,14 +343,20 @@ function listView(root) {
     const run = lastCensus;
     if (!run || run.done || !slots.stage) return;
     const event = run.stage;
-    if (!event) return put(slots.stage, waiting(`Envoi de ${plural(run.files, "fichier", "fichiers")}…`));
+    const which = run.files > 1 ? `Fichier ${event?.number} sur ${run.files} · ` : "";
+    if (!event) return put(slots.stage, waiting("Préparation…"));
     if (event.type === "refreshing") return put(slots.stage, waiting("Mise à jour du troupeau…"));
+    if (event.type === "sending") {
+      return put(slots.stage, event.sent < 1
+        ? progress(event.sent, `${which}Envoi de ${event.file} · ${Math.round(event.sent * 100)} %`)
+        : waiting(`${which}${event.file} envoyé, analyse…`));
+    }
     if (event.type !== "reading") {
       const label = event.type === "locating" ? "Détection des vaches sur les photos du troupeau" : "Indexation des photos du troupeau";
-      return put(slots.stage, progress(event.done / Math.max(event.total, 1), `${label} · ${event.done} sur ${event.total}`));
+      return put(slots.stage, progress(event.done / Math.max(event.total, 1), `${which}${label} · ${event.done} sur ${event.total}`));
     }
     put(slots.stage, waiting(
-      `${run.files > 1 ? `Fichier ${event.number} sur ${event.files} · ` : ""}${plural(event.frames, "image analysée", "images analysées")} · ${plural(event.cows, "vache suivie", "vaches suivies")}`));
+      `${which}${plural(event.frames, "image analysée", "images analysées")} · ${plural(event.cows, "vache suivie", "vaches suivies")}`));
   }
 
   function renderReport() {
@@ -334,12 +380,17 @@ function listView(root) {
             h("br"), h("br"), "Une même vache vue dans plusieurs fichiers n'est enregistrée qu'une fois. Une vidéo est lue sur toute sa longueur : jusqu'à 3 images par seconde, la plus nette de chaque instant (60 au plus). Filmez lentement, bien éclairé ; 1080p suffit.")),
         run.done ? button("Fermer", () => { lastCensus = null; view.update(); }, "plain small") : slots.stage),
       run.error ? h("p", { class: "notice error", role: "alert" }, run.error) : null,
+      run.done && run.pending.length && lastCensus === run
+        ? button(`Reprendre · ${plural(run.pending.length, "fichier restant", "fichiers restants")}`, () => analyse(run))
+        : null,
       run.done && !run.error && !run.cows.length
         ? h("p", {}, run.unreadable.length === run.files
           ? "Aucun fichier n'a pu être lu. Essayez avec une autre vidéo ou photo."
           : "Aucune vache repérée. Essayez une vidéo où les vaches sont entières, de côté et d'assez près.")
-        : run.cows.length ? h("p", { role: run.done ? "status" : null }, `${parts.join(" · ")}.`)
-          : !run.done ? h("p", { class: "caption" }, "Gardez cette page ouverte jusqu'à la fin de l'analyse.") : null,
+        : run.cows.length ? h("p", { role: run.done ? "status" : null }, `${parts.join(" · ")}.`) : null,
+      run.done ? null : h("p", { class: "caption" }, TOUCH
+        ? "Gardez cette page ouverte et l'écran allumé jusqu'à la fin : verrouiller le téléphone ou changer d'application interrompt l'envoi."
+        : "Gardez cette page ouverte jusqu'à la fin de l'analyse."),
       run.done && created.length && store.cows.some((cow) => cow.unnamed)
         ? button("Numéroter les nouvelles vaches", () => {
           pending.focus({ preventScroll: true });

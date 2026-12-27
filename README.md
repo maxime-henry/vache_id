@@ -33,9 +33,13 @@ somewhere other than `data\library`.
 
 ### On an iPhone
 
-The interface adapts to phones: bottom tab bar, larger touch controls, tap on **?** for help, and on the Identifier
-page or a cow's page the picker offers the camera or the photo library (HEIC photos
-arrive as JPEG; videos as MOV). To connect to the computer over the same Wi-Fi:
+The interface adapts to phones: bottom tab bar, larger touch controls, tap on **?** for help, and on the Identifier,
+Troupeau or a cow's page the picker offers the camera or the photo library. Several videos can be picked at once
+for a census: Safari hands over the original clips at full resolution (it re-encodes them first, which can take a
+moment), and the app turns HEIC photos into JPEG. The census sends the files one at a time with upload progress and
+keeps the screen on; locking the phone or leaving Safari cuts the upload, and **Reprendre** then continues with
+the remaining files. Full-resolution clips are large (a few hundred MB for 30 s of 4K): over a mobile connection,
+film in 1080p (Réglages → Appareil photo → Enregistrement vidéo). To connect to the computer over the same Wi-Fi:
 
 ```powershell
 uv run vache-id --host 0.0.0.0

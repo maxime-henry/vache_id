@@ -4,8 +4,14 @@ export const FALLBACK_THRESHOLD = 0.6;
 export const DEFAULT_MARGIN = 0.05;
 // Phones and tablets: no drag and drop, no hover, no folder picker.
 export const TOUCH = matchMedia("(hover: none) and (pointer: coarse)").matches;
-export const MEDIA_ACCEPT = ".jpg,.jpeg,.png,.webp,.bmp,.mp4,.mov,.m4v,.avi";
+// "image/*" matters on iPhone: Safari then hands over the original clips (re-encoded at full resolution) instead of
+// 360×480 copies, and photos as HEIC, which media() turns into JPEG.
+export const MEDIA_ACCEPT = "image/*,video/*,.jpg,.jpeg,.png,.webp,.bmp,.heic,.heif,.mp4,.mov,.m4v,.avi";
 export const MEDIA_PATTERN = /\.(jpe?g|png|webp|bmp|mp4|mov|m4v|avi)$/i;
+const HEIC = /\.(heic|heif)$/i;
+// Most iPhones' canvases stop at 16.7 million pixels; larger photos are scaled down to fit.
+const CANVAS_PIXELS = 16_000_000;
+const NETWORK_LOST = "La connexion au serveur a été coupée (réseau perdu, écran verrouillé ou Safari mis en arrière-plan).";
 
 export async function failure(response) {
   // Signed out (only when the server has a password): back to the login page.
@@ -55,27 +61,105 @@ export async function nameCow(cow, name) {
   }
 }
 
-export async function* ndjson(path, form) {
-  const response = await fetch(`/api${path}`, { method: "POST", body: form });
-  if (!response.ok) throw new Error(await failure(response));
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+// Streamed NDJSON events of a POST. With onUpload, the upload is followed (onUpload(fraction sent)): it goes over
+// XMLHttpRequest, as fetch cannot tell. Errors from a lost connection carry `network: true`.
+export async function* ndjson(path, form, { onUpload } = {}) {
+  const chunks = onUpload ? xhrText(`/api${path}`, form, onUpload) : fetchText(`/api${path}`, form);
   let pending = "";
+  for await (const value of chunks) {
+    const lines = (pending + value).split("\n");
+    pending = lines.pop();
+    for (const line of lines) {
+      if (!line) continue;
+      const event = JSON.parse(line);
+      if (event.type === "error") throw new Error(event.message);
+      yield event;
+    }
+  }
+}
+
+const lost = () => Object.assign(new Error(NETWORK_LOST), { network: true });
+
+async function* fetchText(url, form) {
+  let response;
+  try {
+    response = await fetch(url, { method: "POST", body: form });
+  } catch {
+    throw lost();
+  }
+  if (!response.ok) throw Object.assign(new Error(await failure(response)), { status: response.status });
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   try {
     for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      const lines = (pending + value).split("\n");
-      pending = lines.pop();
-      for (const line of lines) {
-        if (!line) continue;
-        const event = JSON.parse(line);
-        if (event.type === "error") throw new Error(event.message);
-        yield event;
+      let next;
+      try {
+        next = await reader.read();
+      } catch {
+        throw lost();
       }
+      if (next.done) break;
+      yield next.value;
     }
   } finally {
     reader.cancel().catch(() => {});
   }
+}
+
+async function* xhrText(url, form, onUpload) {
+  const xhr = new XMLHttpRequest();
+  const queue = [];
+  let seen = 0;
+  let ended = false;
+  let wake = null;
+  const notify = () => { wake?.(); wake = null; };
+  const take = () => {
+    if (xhr.status !== 200 || xhr.responseText.length <= seen) return;
+    queue.push(xhr.responseText.slice(seen));
+    seen = xhr.responseText.length;
+  };
+  xhr.open("POST", url);
+  xhr.upload.addEventListener("progress", (event) => { if (event.lengthComputable) onUpload(event.loaded / event.total); });
+  xhr.upload.addEventListener("load", () => onUpload(1));
+  xhr.addEventListener("progress", () => { take(); notify(); });
+  xhr.addEventListener("loadend", () => { take(); ended = true; notify(); });
+  xhr.send(form);
+  try {
+    for (;;) {
+      if (queue.length) yield queue.shift();
+      else if (ended) break;
+      else await new Promise((resolve) => { wake = resolve; });
+    }
+    if (!xhr.status) throw lost();
+    if (xhr.status !== 200) {
+      const response = new Response(xhr.responseText, { status: xhr.status, statusText: xhr.statusText,
+        headers: { "Content-Type": xhr.getResponseHeader("Content-Type") ?? "text/plain" } });
+      throw Object.assign(new Error(await failure(response)), { status: xhr.status });
+    }
+  } finally {
+    if (!ended) xhr.abort();
+  }
+}
+
+// Keeps the screen on (when the browser allows it) until the returned function is called: a phone that locks
+// suspends the page and cuts its uploads. The lock is lost whenever the page is hidden, so it is taken again.
+export function keepAwake() {
+  let lock = null;
+  let held = true;
+  const take = async () => {
+    if (!held || lock || document.visibilityState !== "visible" || !navigator.wakeLock) return;
+    const taken = await navigator.wakeLock.request("screen").catch(() => null);
+    if (!held) return taken?.release().catch(() => {});
+    lock = taken;
+    lock?.addEventListener("release", () => { lock = null; });
+  };
+  document.addEventListener("visibilitychange", take);
+  take();
+  return () => {
+    held = false;
+    document.removeEventListener("visibilitychange", take);
+    lock?.release().catch(() => {});
+    lock = null;
+  };
 }
 
 const present = (children) => children.flat(Infinity).filter((child) => child != null && child !== false);
@@ -277,22 +361,60 @@ export function dropTarget(element, onFiles) {
   element.addEventListener("dragenter", (event) => { event.preventDefault(); depth += 1; element.classList.add("dragging"); });
   element.addEventListener("dragover", (event) => event.preventDefault());
   element.addEventListener("dragleave", () => { depth -= 1; if (depth <= 0) { depth = 0; element.classList.remove("dragging"); } });
-  element.addEventListener("drop", (event) => {
+  element.addEventListener("drop", async (event) => {
     event.preventDefault();
     depth = 0;
     element.classList.remove("dragging");
-    const files = [...event.dataTransfer.files].filter((file) => MEDIA_PATTERN.test(file.name));
+    const files = await media([...event.dataTransfer.files]);
     if (files.length) onFiles(files);
-    else toast("Déposez des photos JPG, PNG, WEBP, BMP ou des vidéos MP4, MOV, M4V, AVI.", "error");
   });
+}
+
+// A HEIC photo (iPhone) as a JPEG, through the browser's own decoder (Safari has one; others refuse).
+async function jpeg(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    const scale = Math.min(1, Math.sqrt(CANVAS_PIXELS / (image.naturalWidth * image.naturalHeight)));
+    const canvas = h("canvas", { width: Math.round(image.naturalWidth * scale), height: Math.round(image.naturalHeight * scale) });
+    canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
+    if (!blob) throw new Error("conversion impossible");
+    return new File([blob], file.name.replace(HEIC, ".jpg"), { type: "image/jpeg", lastModified: file.lastModified });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+// The chosen files the app can send: HEIC photos become JPEG, other types are left out (and reported).
+export async function media(files) {
+  const kept = [];
+  const refused = [];
+  for (const file of files) {
+    if (MEDIA_PATTERN.test(file.name)) kept.push(file);
+    else if (HEIC.test(file.name) || /^image\/hei[cf]/.test(file.type)) {
+      try {
+        kept.push(await jpeg(file));
+      } catch {
+        refused.push(file.name);
+      }
+    } else refused.push(file.name);
+  }
+  if (refused.length) {
+    toast(`${refused.length === 1 ? `${refused[0]} ignoré` : `${refused.length} fichiers ignorés`} : illisible ou format non pris en charge (photos JPG, PNG, WEBP, BMP, HEIC ; vidéos MP4, MOV, M4V, AVI).`, "error");
+  }
+  return kept;
 }
 
 export function filePicker({ multiple = false, directory = false, onFiles }) {
   const input = h("input", { type: "file", accept: directory ? null : MEDIA_ACCEPT, multiple, hidden: true });
   if (directory) input.setAttribute("webkitdirectory", "");
-  input.addEventListener("change", () => {
-    const files = [...input.files];
+  input.addEventListener("change", async () => {
+    const chosen = [...input.files];
     input.value = "";
+    const files = directory ? chosen : await media(chosen);
     if (files.length) onFiles(files);
   });
   return input;

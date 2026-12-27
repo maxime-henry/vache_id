@@ -249,6 +249,22 @@ class ApiTests(unittest.TestCase):
                   if item["source"] == "big.png"]
         self.assertEqual((crop["width"], crop["height"]), (1000, 1000))
 
+    def test_census_spools_uploads_to_disk_and_removes_them(self):
+        self.cow("Daisy", [1])
+        model = self.model()
+        spool = self.root / "spool"
+        spool.mkdir()
+        self.enterContext(patch.object(tempfile, "tempdir", str(spool)))
+        stream = events(self.client.post("/api/census", data={"model_id": model["id"]},
+                                         files=[("files", ("cow.png", photo(3), "image/png"))]))
+        self.assertEqual(stream[-1]["type"], "done")
+        self.assertEqual(list(spool.iterdir()), [])
+        with patch("vache_id.server.MAX_SPOOLED_BYTES", 100):
+            response = self.client.post("/api/census", data={"model_id": model["id"]},
+                                        files=[("files", ("cow.png", photo(3), "image/png"))])
+        self.assertEqual(response.status_code, 413)
+        self.assertEqual(list(spool.iterdir()), [])
+
     def test_a_tested_cow_can_join_the_herd_as_a_new_unnamed_cow(self):
         daisy = self.cow("Daisy", [1])
         model = self.model()

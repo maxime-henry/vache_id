@@ -44,7 +44,7 @@ def fingerprint(image: Image.Image) -> str:
     return sha256(f"{image.width}x{image.height}:".encode() + image.tobytes()).hexdigest()
 
 
-def read_media(contents: bytes, suffix: str, max_frames: int, spread: bool = False,
+def read_media(contents: bytes | Path, suffix: str, max_frames: int, spread: bool = False,
                per_second: float = 1.0) -> Iterator[tuple[float, Image.Image]]:
     """Yield (seconds, image) pairs: the photo itself, or the sharpest frame of each 1/`per_second` slice of a clip.
 
@@ -56,19 +56,23 @@ def read_media(contents: bytes, suffix: str, max_frames: int, spread: bool = Fal
             yield seconds, shrink(original)
 
 
-def read_originals(contents: bytes, suffix: str, max_frames: int, spread: bool = False,
+def read_originals(contents: bytes | Path, suffix: str, max_frames: int, spread: bool = False,
                    per_second: float = 1.0) -> Iterator[tuple[float, Image.Image]]:
-    """Like read_media, but at full resolution (upright RGB): cows are cut from these so 4K clips give sharp crops."""
+    """Like read_media, but at full resolution (upright RGB): cows are cut from these so 4K clips give sharp crops.
+
+    `contents` is the file itself, or a Path to it (large clips are kept on disk rather than in memory).
+    """
     suffix = suffix.lower()
     if suffix in PHOTO_TYPES:
-        with Image.open(BytesIO(contents)) as source:
+        with Image.open(contents if isinstance(contents, Path) else BytesIO(contents)) as source:
             yield 0.0, upright(source)
         return
     if suffix not in VIDEO_TYPES:
         raise ValueError(f"Type de fichier non pris en charge : '{suffix or 'inconnu'}'.")
     with TemporaryDirectory(prefix="vache-id-") as directory:
-        path = Path(directory) / f"clip{suffix}"
-        path.write_bytes(contents)
+        path = contents if isinstance(contents, Path) else Path(directory) / f"clip{suffix}"
+        if not isinstance(contents, Path):
+            path.write_bytes(contents)
         capture = cv2.VideoCapture(str(path))
         try:
             fps = capture.get(cv2.CAP_PROP_FPS)
