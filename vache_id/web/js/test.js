@@ -1,7 +1,7 @@
 import { fingerprint, scatter } from "./charts.js";
 import {
   DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, busy, button, cowColor, decide as rule, dropTarget, empty, filePicker,
-  h, hero, percent, progress, refresh, score, segmented, store, tip, toast, ndjson, photoUrl, put } from "./core.js";
+  h, hero, nameCow, percent, progress, refresh, score, segmented, store, tip, toast, ndjson, photoUrl, put } from "./core.js";
 
 const TOP_FEATURES = 20;
 
@@ -92,6 +92,8 @@ export default function testView(root, modelParam) {
     const run = state.run = {
       file, frames: [], tracks: new Map(), track: null, gallery: null, indexing: null,
       selected: 0, follow: true, complete: false, error: null,
+      // The server keeps each cow's good views under `capture`; `saved` maps tracks to the cows they joined.
+      capture: null, newCowViews: 2, saved: new Map(),
     };
     renderResults();
     const form = new FormData();
@@ -100,7 +102,9 @@ export default function testView(root, modelParam) {
     try {
       for await (const event of ndjson("/recognize", form)) {
         if (run !== state.run) return;
-        if (event.type === "locating" || event.type === "indexing") {
+        if (event.type === "model") {
+          run.capture = event.capture;
+        } else if (event.type === "locating" || event.type === "indexing") {
           run.indexing = event;
           renderStage();
         } else if (event.type === "gallery") {
@@ -116,8 +120,10 @@ export default function testView(root, modelParam) {
           else { renderFilm(); renderSelected(); }
         } else if (event.type === "done") {
           run.complete = true;
+          run.newCowViews = event.new_cow_views;
           renderSelected();
           renderStage();
+          addStrangers(run);
         }
       }
     } catch (error) {
@@ -128,6 +134,31 @@ export default function testView(root, modelParam) {
   }
 
   const slots = {};
+
+  // Every cow judged unknown with enough good views joins the herd as a new cow without number, so the herd grows
+  // as you test; you give it its ear tag number here or later on the herd page. A capture that is itself a herd
+  // photo is left alone: its cow was only excluded from the comparison, not unknown.
+  async function addStrangers(run) {
+    if (!run.capture || run.frames.some((frame) => frame.duplicates.length)) return;
+    const strangers = [...run.tracks.values()]
+      .filter((cow) => decide(cow) === "unknown" && cow.views >= run.newCowViews && !run.saved.has(cow.track));
+    for (const cow of strangers) {
+      try {
+        const saved = await api(`/captures/${run.capture}/save`, { method: "POST", body: { track: cow.track } });
+        run.saved.set(cow.track, saved.cow);
+      } catch (error) {
+        if (error.status !== 409) toast(error.message, "error");
+      }
+    }
+    if (!run.saved.size) return;
+    await refresh("cows", "status").catch(() => {});
+    if (run !== state.run) return;
+    const [first] = run.saved.values();
+    toast(run.saved.size === 1
+      ? `Vache inconnue ajoutée au troupeau : ${first.name}. Donnez-lui son numéro.`
+      : `${run.saved.size} vaches inconnues ajoutées au troupeau, sans numéro pour l'instant.`);
+    renderVerdicts();
+  }
 
   function cardHead(title, help, ...extra) {
     return h("div", { class: "card-head" }, h("h2", {}, title, help && tip(help)), ...extra);
@@ -239,7 +270,7 @@ export default function testView(root, modelParam) {
             h("code", {}, "photo_id"), ", ", h("code", {}, "vector"), "). Chaque vector est un BLOB de 512 float32, soit 2 048 octets. Les nouvelles photos sont indexées automatiquement ; les embeddings sont supprimés avec leur photo ou leur modèle."),
           h("li", {}, h("b", {}, "Cadre de la vache sur chaque photo"), " : colonne ", h("code", {}, "box"), " de la table ", h("code", {}, "photos"),
             ". Il est trouvé par le détecteur à l'ajout de la photo (la plus grande vache visible), ou à la première indexation pour les photos plus anciennes. Les embeddings sont calculés sur ce recadrage ; sans vache détectée, la photo entière est utilisée."),
-          h("li", {}, h("b", {}, "Embedding de la capture testée"), " : calculé en mémoire et envoyé au navigateur, jamais enregistré. La capture elle-même n'est conservée que si vous cliquez sur « Ajouter au troupeau »."),
+          h("li", {}, h("b", {}, "Embedding de la capture testée"), " : calculé en mémoire et envoyé au navigateur, jamais enregistré. Les meilleures vues de chaque vache repérée restent en mémoire une demi-heure : une vache inconnue avec assez de bonnes vues rejoint aussitôt le troupeau, sans numéro ; les autres seulement si vous cliquez sur « Ajouter au troupeau »."),
           h("li", {}, h("b", {}, "Photos"), " : ", path("photos", "<id>.jpg"), " (et ", h("code", {}, "<id>_thumb.jpg"), " pour les vignettes). ",
             h("b", {}, "Poids des modèles"), " : ", path("models", "<id>.pth"), ". ",
             h("b", {}, "Thresholds et métriques"), " : table ", h("code", {}, "models"), " de la même base."))));
@@ -516,40 +547,76 @@ export default function testView(root, modelParam) {
       set && !cow.good_frames ? h("p", { class: "caption" }, "Aucune bonne vue de cette vache (coupée par le bord, trop petite ou mal détectée) : la décision repose sur des vues médiocres, à confirmer.") : null,
       visible ? null : h("p", { class: "caption" }, "Cette vache n'apparaît pas sur l'image affichée : sa dernière décision connue est conservée."),
       frame.duplicates.length ? h("p", { class: "caption" }, "Cette image exacte est déjà dans le troupeau : cette photo a été exclue de la comparaison.") : null,
-      run.tracks.size > 1
-        ? h("p", { class: "enroll hint" }, "Plusieurs vaches sont repérées dans cette capture : pour l'ajouter au troupeau, utilisez une capture où la vache est seule ou nettement la plus grande, car l'ajout garde la plus grande vache de chaque image.")
-        : enrollForm(accepted ? best : null),
+      run.saved.has(cow.track) ? savedCard(cow) : enrollForm(cow, accepted ? best : null),
     );
   }
 
-  function enrollForm(suggested) {
+  // The new unnamed cow this unknown cow became: name it (merging with the cow that already has the number), or undo.
+  function savedCard(cow) {
     const run = state.run;
-    const name = h("input", { placeholder: "Nom de la nouvelle vache", hidden: true });
+    const saved = run.saved.get(cow.track);
+    const input = h("input", { placeholder: "N° de boucle", maxLength: 80, enterKeyHint: "done" });
+    const save = h("button", { class: "button primary small", type: "submit" }, "Enregistrer");
+    const undo = button("Annuler l'ajout", () => busy(undo, async () => {
+      await api(`/cows/${saved.id}`, { method: "DELETE" });
+      run.saved.delete(cow.track);
+      await refresh("cows", "status");
+      toast(`${saved.name} retirée du troupeau.`);
+      renderDecision();
+    }), "plain small");
+    return h("div", { class: "enroll" },
+      h("span", { class: "field-label" }, saved.unnamed ? "Ajoutée au troupeau, sans numéro" : "Ajoutée au troupeau",
+        tip("Une vache inconnue dont la capture offre de bonnes vues (cadrée entière, assez grande, bien détectée) rejoint automatiquement le troupeau avec ses meilleures vues. Elle sert aussitôt à reconnaître les captures suivantes. Retrouvez les vaches sans numéro dans Troupeau → À identifier.")),
+      h("p", {}, "Enregistrée comme ", h("a", { href: `#/herd/${saved.id}` }, saved.name), saved.unnamed
+        ? ". Saisissez le numéro de sa boucle ; s'il existe déjà, les deux fiches sont réunies."
+        : "."),
+      saved.unnamed ? h("form", {
+        class: "row",
+        onSubmit: async (event) => {
+          event.preventDefault();
+          if (!input.value.trim()) return input.focus();
+          const named = await busy(save, () => nameCow(saved, input.value));
+          if (!named) return;
+          run.saved.set(cow.track, named);
+          await refresh("cows", "status").catch(() => {});
+          toast(named.id === saved.id ? `${named.name} enregistrée.` : `Réunie avec ${named.name}.`);
+          renderDecision();
+        },
+      }, input, save) : null,
+      saved.unnamed ? h("div", { class: "row" }, undo) : null);
+  }
+
+  function enrollForm(cow, suggested) {
+    const run = state.run;
+    if (!cow.views) {
+      return h("p", { class: "enroll hint" }, "Aucune bonne vue de cette vache (coupée par le bord, trop petite ou mal détectée) : rien à ajouter au troupeau depuis cette capture.");
+    }
+    const name = h("input", { placeholder: "N° de boucle (facultatif)", hidden: true });
     const choice = h("select", {
       onChange: () => { name.hidden = choice.value !== "new"; if (!name.hidden) name.focus(); },
     },
     h("option", { value: "" }, "Choisir une vache…"),
-    store.cows.map((cow) => h("option", { value: cow.id, selected: cow.id === suggested?.cow_id }, cow.name)),
+    store.cows.map((item) => h("option", { value: item.id, selected: item.id === suggested?.cow_id }, item.name)),
     h("option", { value: "new" }, "Nouvelle vache…"));
     const add = button("Ajouter au troupeau", () => busy(add, async () => {
-      let cowId = choice.value;
-      if (!cowId) throw new Error("Indiquez de quelle vache il s'agit.");
-      if (cowId === "new") cowId = (await api("/cows", { method: "POST", body: { name: name.value } })).id;
-      const form = new FormData();
-      form.append("files", run.file);
-      const result = await api(`/cows/${cowId}/media`, { method: "POST", form });
+      if (!choice.value) throw new Error("Indiquez de quelle vache il s'agit.");
+      const fresh = choice.value === "new";
+      const result = await api(`/captures/${run.capture}/save`, {
+        method: "POST", body: { track: cow.track, cow_id: fresh ? null : Number(choice.value) } });
+      let target = result.cow;
+      if (fresh && name.value.trim()) target = await nameCow(target, name.value) ?? target;
+      if (fresh) run.saved.set(cow.track, target);
       await refresh("cows", "status");
-      const failed = result.files.find((item) => item.error);
-      if (failed) throw new Error(failed.error);
-      toast(result.added
-        ? `${result.added} ${result.added === 1 ? "photo ajoutée" : "images ajoutées"} au troupeau.`
-        : "Déjà dans le troupeau.");
+      toast(fresh
+        ? `${target.name} ajoutée au troupeau.`
+        : result.added ? `${result.added} ${result.added === 1 ? "vue ajoutée" : "vues ajoutées"} à ${target.name}.` : "Ces vues sont déjà dans le troupeau.");
+      if (fresh) renderDecision();
     }, "Ajout…"), "secondary");
     return h("div", { class: "enroll" },
       h("span", { class: "field-label" }, "Confirmez l'identité pour enrichir le troupeau",
-        tip("Ajouter la capture au troupeau ne ré-entraîne pas le modèle : ses images rejoignent simplement la galerie de comparaison. L'effet est donc immédiat pour les prochains tests.")),
+        tip("Ajouter la capture au troupeau ne ré-entraîne pas le modèle : les meilleures vues de cette vache (jusqu'à 6) rejoignent simplement la galerie de comparaison. L'effet est donc immédiat pour les prochains tests.")),
       h("div", { class: "row" }, choice, name, add),
-      h("span", { class: "hint" }, "Ne l'ajoutez qu'après avoir vérifié la boucle d'oreille. Les nouvelles photos du troupeau servent immédiatement à la reconnaissance."));
+      h("span", { class: "hint" }, `${cow.views} ${cow.views === 1 ? "bonne vue" : "bonnes vues"} de cette vache. Ne l'ajoutez qu'après avoir vérifié la boucle d'oreille. Les nouvelles photos du troupeau servent immédiatement à la reconnaissance.`));
   }
 
   function render() {

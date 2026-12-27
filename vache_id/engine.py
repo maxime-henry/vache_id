@@ -1,15 +1,17 @@
 import threading
 from collections import OrderedDict
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
+import onnxruntime as ort
 import torch
 from PIL import Image
 
-from vache_id.detection import Detection, Detector, main_box
+from vache_id.detection import RUN_OPTIONS, Detection, Detector, main_box, onnx_session
 from vache_id.library import Library
-from vache_id.networks import ReIDNet, eval_transform, load_checkpoint
+from vache_id.networks import IMAGE_SIZE, ReIDNet, eval_transform, load_checkpoint
 
 BATCH_SIZE = 16
 
@@ -43,16 +45,33 @@ def embed(net: ReIDNet, images: list[Image.Image], device: torch.device) -> np.n
     return np.concatenate(outputs) if outputs else np.empty((0, 0), dtype=np.float32)
 
 
+def embed_exported(session: ort.InferenceSession, images: list[Image.Image]) -> np.ndarray:
+    """Same embeddings as embed(), from the model's ONNX export (vache_id.ondevice), which normalizes by itself."""
+    outputs = []
+    for start in range(0, len(images), BATCH_SIZE):
+        batch = np.stack([np.asarray(image.resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BILINEAR),
+                                     dtype=np.float32).transpose(2, 0, 1) / 255
+                          for image in images[start:start + BATCH_SIZE]])
+        outputs.append(session.run(None, {"images": batch}, RUN_OPTIONS)[0])
+    return np.concatenate(outputs) if outputs else np.empty((0, 0), dtype=np.float32)
+
+
 class Engine:
+    """Runs the models. `exported(model_id)` is where a model's ONNX export is once prepared: on CPU, ONNX Runtime
+    then embeds with it, faster than PyTorch, which still serves models not exported yet."""
+
     def __init__(self, library: Library, device: torch.device, detector: Detector | None = None,
-                 cache_size: int = 2):
+                 cache_size: int = 2, exported: Callable[[str], Path] | None = None, threads: int | None = None):
         self.library = library
         self.device = device
         self.detector = detector
         self.cache_size = cache_size
+        self.exported = exported if device.type == "cpu" else None
+        self.threads = threads
         self._lock = threading.Lock()
         self._locate_lock = threading.Lock()
         self._nets: OrderedDict[str, ReIDNet] = OrderedDict()
+        self._sessions: OrderedDict[str, ort.InferenceSession] = OrderedDict()
 
     def net(self, model_id: str) -> ReIDNet:
         with self._lock:
@@ -66,11 +85,32 @@ class Engine:
                 self._nets.popitem(last=False)
             return self._nets[model_id]
 
+    def session(self, model_id: str) -> ort.InferenceSession | None:
+        if self.exported is None:
+            return None
+        with self._lock:
+            if model_id in self._sessions:
+                self._sessions.move_to_end(model_id)
+                return self._sessions[model_id]
+            path = self.exported(model_id)
+            if not path.exists():
+                return None
+            self._sessions[model_id] = onnx_session(path, self.threads)
+            # The PyTorch copy is no longer needed: free its memory.
+            self._nets.pop(model_id, None)
+            while len(self._sessions) > self.cache_size:
+                self._sessions.popitem(last=False)
+            return self._sessions[model_id]
+
     def forget(self, model_id: str) -> None:
         with self._lock:
             self._nets.pop(model_id, None)
+            self._sessions.pop(model_id, None)
 
     def embed(self, model_id: str, images: list[Image.Image]) -> np.ndarray:
+        session = self.session(model_id)
+        if session is not None:
+            return embed_exported(session, images)
         return embed(self.net(model_id), images, self.device)
 
     def detect(self, image: Image.Image) -> list[Detection]:

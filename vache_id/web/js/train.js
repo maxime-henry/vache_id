@@ -15,34 +15,18 @@ const metricsHelp = () => [
   h("b", {}, "mAP"), " (mean Average Precision) : récompense aussi le fait de classer toutes les photos de la bonne vache avant celles des autres vaches. Plus exigeant que Rank-1.", h("br"), h("br"),
   h("b", {}, "Open-set accuracy"), " : part des décisions correctes au threshold calibré, en comptant à la fois les vaches connues bien nommées et les vaches inconnues bien rejetées. C'est le chiffre le plus proche de l'usage réel.",
 ];
-
-function roundHalfEven(value) {
-  const rounded = Math.round(value);
-  return Math.abs(value % 1) === 0.5 && rounded % 2 ? rounded - 1 : rounded;
-}
-
-function plan(cows, settings) {
-  let train = 0;
-  let validation = 0;
-  let trainable = 0;
-  for (const cow of cows) {
-    const held = Math.max(0, Math.min(cow.photos - 2, roundHalfEven(cow.photos * settings.holdout)));
-    validation += held;
-    train += cow.photos - held;
-    if (cow.photos >= 2) trainable += 1;
-  }
-  const unknown = Math.max(0, Math.min(trainable - 2, Math.floor(cows.length * settings.unknown_cows)));
-  const kept = cows.length ? (cows.length - unknown) / cows.length : 0;
-  const perEpoch = Math.max(1, Math.ceil((train * kept) / (settings.cows_per_batch * settings.photos_per_cow)));
-  return { unknown, trained: trainable - unknown, validation: Math.round(validation * kept), steps: perEpoch * settings.epochs };
-}
+// The split is asked of the server (it groups each clip's frames), once the sliders have been still this long.
+const PLAN_DELAY = 250;
 
 export default function trainView(root) {
   const settings = {
     base_model_id: null, name: "", scope: "last", epochs: 6, learning_rate: 0.0001,
-    cows_per_batch: 6, photos_per_cow: 4, margin: 0.3, holdout: 0.25, unknown_cows: 0.2, seed: 0,
+    cows_per_batch: 6, photos_per_cow: 4, margin: 0.3, holdout: 0.25, unknown_cows: 0.2, seed: 0, patience: 3,
   };
   let nameEdited = false;
+  // The pending split request (see renderSummary), and the latest one asked, so an older answer is ignored.
+  let planTimer;
+  let planned = 0;
   const form = h("section", { class: "card form" });
   const live = h("section", { class: "card live-run" });
   const summary = h("p", { class: "summary" });
@@ -69,7 +53,7 @@ export default function trainView(root) {
     }
     if (!nameEdited) settings.name = defaultName();
     const base = h("select", {
-      onChange: () => { settings.base_model_id = base.value; if (!nameEdited) name.value = settings.name = defaultName(); },
+      onChange: () => { settings.base_model_id = base.value; if (!nameEdited) name.value = settings.name = defaultName(); renderSummary(); },
     }, store.models.map((model) => h("option", { value: model.id, selected: model.id === settings.base_model_id }, model.name)));
     const name = h("input", { value: settings.name, maxLength: 80, onInput: () => { nameEdited = true; settings.name = name.value; } });
     const scopeHint = h("span", { class: "hint" }, SCOPES.find((scope) => scope.value === settings.scope).hint);
@@ -86,7 +70,7 @@ export default function trainView(root) {
         }), scopeHint),
       slider({ label: "Epochs", min: 1, max: 30, step: 1, value: settings.epochs, onInput: set("epochs"),
         help: [h("b", {}, "Une epoch"), " = un passage complet sur toutes les photos d'entraînement. Plus d'epochs = plus d'apprentissage, mais au-delà d'un certain point le modèle apprend les photos par cœur (overfitting).",
-          h("br"), h("br"), "La meilleure epoch sur les photos held-out est conservée automatiquement : en mettre un peu trop coûte surtout du temps. Conseil : 6 à 10."] }),
+          h("br"), h("br"), "La meilleure epoch sur les photos held-out est conservée automatiquement, et l'entraînement s'arrête de lui-même quand il ne progresse plus (voir Patience dans Avancé) : en mettre un peu trop coûte peu. Conseil : 6 à 10."] }),
       h("div", { class: "field" }, h("span", { class: "field-label" }, "Learning rate",
         tip("La taille des corrections appliquées aux poids du réseau à chaque step. Trop grand : l'entraînement devient instable ou « oublie » ce que le modèle pré-entraîné savait. Trop petit : presque rien ne bouge. 1e-4 se lit 0,0001.")),
         segmented(RATES.map((rate) => ({ value: rate, label: rate.toExponential(0) })), settings.learning_rate,
@@ -110,8 +94,11 @@ export default function trainView(root) {
           format: (value) => value.toFixed(2), onInput: set("margin"),
           help: "La loss (batch-hard triplet) exige que, pour chaque photo, la photo la moins ressemblante de la même vache soit plus proche que la photo la plus ressemblante d'une autre vache, d'au moins cette marge. Plus grande = séparation plus stricte, mais entraînement plus difficile." }),
         h("span", { class: "hint" }, "De combien les photos d'une même vache doivent être plus proches que celles de l'autre vache la plus ressemblante."),
+        slider({ label: "Patience (early stopping)", min: 0, max: 10, step: 1, value: settings.patience,
+          format: (value) => (value ? `${value} epoch${value > 1 ? "s" : ""}` : "jamais"), onInput: set("patience"),
+          help: "Arrête l'entraînement après ce nombre d'epochs sans progrès sur les photos held-out : les epochs suivantes n'auraient fait que coûter du temps, la meilleure étant de toute façon conservée. 0 = toujours aller jusqu'au bout." }),
         field("Random seed", h("input", { type: "number", min: 0, value: settings.seed,
-          onInput: (event) => { settings.seed = Math.max(0, Number(event.target.value) || 0); } }), null,
+          onInput: (event) => { settings.seed = Math.max(0, Number(event.target.value) || 0); renderSummary(); } }), null,
           "Fixe le hasard : répartition held-out, choix des vaches inconnues, composition des batches. Même seed + mêmes données = même résultat. Changez-la pour vérifier qu'un bon résultat n'est pas dû à la chance.")),
       summary,
       startButton,
@@ -120,13 +107,30 @@ export default function trainView(root) {
   }
 
   function renderSummary() {
-    const numbers = plan(store.cows, settings);
-    const ready = numbers.trained >= 2;
+    clearTimeout(planTimer);
+    if (!settings.base_model_id) return;
+    startButton.disabled = true;
+    planTimer = setTimeout(async () => {
+      const asked = ++planned;
+      try {
+        // The name does not change the split: a cleared name field must not make the request invalid.
+        const numbers = await api("/training/plan", { method: "POST", body: { ...settings, name: settings.name || "plan" } });
+        if (asked === planned) showPlan(numbers);
+      } catch (error) {
+        if (asked === planned) put(summary, error.message);
+      }
+    }, PLAN_DELAY);
+  }
+
+  function showPlan(numbers) {
+    const ready = numbers.cows >= 2;
     put(summary, ready
-      ? [`${numbers.trained} vaches pour l'entraînement · ${numbers.unknown} gardées comme inconnues · environ ${numbers.validation} photos held-out · environ ${numbers.steps} steps`,
-        tip("Un step = un batch traité puis une correction des poids. Nombre de steps = steps par epoch × epochs ; chaque epoch voit à peu près toutes les photos d'entraînement une fois.")]
+      ? [`${numbers.cows} vaches pour l'entraînement · ${numbers.unknown_cows} gardées comme inconnues · ${numbers.validation} photos held-out · ${numbers.steps} steps`,
+        tip("Un step = un batch traité puis une correction des poids. Nombre de steps = steps par epoch × epochs ; chaque epoch voit à peu près toutes les photos d'entraînement une fois.",
+          h("br"), h("br"), "Les images d'une même vidéo restent du même côté : une vache n'a de photos held-out que si elle a été filmée ou photographiée à au moins deux moments différents."),
+        numbers.validation ? null : [h("br"), "Aucune photo held-out : filmez au moins une vache une deuxième fois (un autre jour, ou une autre vidéo). Sans elles, l'entraînement ne peut ni mesurer ses progrès, ni calibrer le threshold."]]
       : "L'entraînement demande au moins deux vaches avec deux photos chacune. Ajoutez des photos dans Troupeau.");
-    summary.classList.toggle("warning", !ready);
+    summary.classList.toggle("warning", !ready || !numbers.validation);
     startButton.disabled = !ready || ACTIVE.includes(store.job?.status);
   }
 
@@ -178,6 +182,7 @@ export default function trainView(root) {
       progress(job.steps ? job.step / job.steps : 0,
         `Step ${job.step} sur ${job.steps || "…"} · ${Math.round(elapsed)} s écoulées${eta != null ? ` · environ ${Math.ceil(eta)} s restantes` : ""}`),
       job.error ? h("p", { class: "notice error" }, job.error) : null,
+      job.stopped_early ? h("p", { class: "caption" }, `Early stopping après l'epoch ${job.epochs.length} sur ${job.settings.epochs} : plus de progrès sur les photos held-out depuis ${job.settings.patience} epoch${job.settings.patience > 1 ? "s" : ""}. La meilleure epoch est conservée.`) : null,
       regressed ? h("p", { class: "notice error" }, "Le fine-tuning n'a pas battu le modèle de départ sur les photos held-out. Gardez le modèle de départ, ou essayez Head uniquement, un learning rate plus bas ou moins d'epochs.") : null,
       h("h3", {}, "Training loss", tip("La loss mesure l'erreur du modèle sur le batch courant : de combien la photo la moins ressemblante d'une vache reste plus loin que la photo la plus ressemblante d'une autre vache, plus la triplet margin. 0 = toutes les contraintes respectées.",
         h("br"), h("br"), "En gris la valeur brute à chaque step (bruitée, car chaque batch est différent), en bleu une moyenne lissée. Regardez la tendance, pas les pics.")),

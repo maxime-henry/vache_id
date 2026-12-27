@@ -1,12 +1,18 @@
+import logging
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
+import onnxruntime as ort
 import torch
+from onnxruntime.capi.onnxruntime_pybind11_state import Fail
 from PIL import Image
 from torchvision.models import detection
 from torchvision.ops import nms
 
+logger = logging.getLogger(__name__)
 # COCO knows "cow" but labels top-down or close-up cows as bird, cat, sheep...: any animal class counts.
 ANIMALS = {"bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe"}
 MIN_SCORE = 0.4
@@ -22,6 +28,28 @@ EDGE = 0.01
 CUT_AREA = 0.4
 # On the phone, the same detector scores 100 region proposals instead of 1000: a fifth less work, same cows.
 PHONE_PROPOSALS = 100
+# The server scores 300: on the herd and the barn videos it then finds 97% and 100% of the cows found with 1000,
+# against 91% and 90% with 100, for little extra time.
+SERVER_PROPOSALS = 300
+# ONNX Runtime keeps the memory of each run in an arena to reuse it, a few hundred megabytes held for good: too much
+# for a 2 GB server. Shrinking it after each run costs no measurable time.
+RUN_OPTIONS = ort.RunOptions()
+RUN_OPTIONS.add_run_config_entry("memory.enable_memory_arena_shrinkage", "cpu:0")
+# The exported detector cannot reshape an empty set of regions: on a frame where it finds no region at all (a wall,
+# the sky), its box head fails ("Input shape:{0,364}") where PyTorch finds no cow. web/js/ondevice.js does the same.
+NO_REGION = "Input shape:{0,"
+
+
+def onnx_session(path: Path, threads: int | None = None) -> ort.InferenceSession:
+    """An exported model (vache_id.ondevice) on the CPU, on all its cores unless `threads`; run it with RUN_OPTIONS."""
+    options = ort.SessionOptions()
+    # Images and batches change size from one run to the next: planning memory for one size is wasted.
+    options.enable_mem_pattern = False
+    # A failed run raises its error anyway; the expected NO_REGION failure should not fill the logs.
+    options.log_severity_level = 4
+    if threads:
+        options.intra_op_num_threads = threads
+    return ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
 
 
 @dataclass(frozen=True)
@@ -114,26 +142,49 @@ def network(proposals: int | None = None) -> tuple[torch.nn.Module, list[int]]:
 
 @dataclass
 class Detector:
-    """COCO Faster R-CNN (MobileNetV3), downloaded on first use: about half a second per frame on CPU."""
+    """COCO Faster R-CNN (MobileNetV3), downloaded on first use.
+
+    `exported` prepares its ONNX export (vache_id.ondevice): ONNX Runtime then runs it, about three times faster
+    than PyTorch on CPU (some 200 ms a frame on two cores). Without it, or if the export fails, PyTorch runs it.
+    """
 
     device: torch.device
+    exported: Callable[[], Path] | None = None
+    threads: int | None = None
     _net: torch.nn.Module | None = field(default=None, init=False, repr=False)
-    _animals: torch.Tensor | None = field(default=None, init=False, repr=False)
+    _session: ort.InferenceSession | None = field(default=None, init=False, repr=False)
+    _animals: list[int] = field(default_factory=list, init=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
-    def _load(self) -> torch.nn.Module:
+    def load(self) -> None:
         with self._lock:
-            if self._net is None:
-                net, animals = network()
-                self._animals = torch.tensor(animals)
+            if self._net is not None or self._session is not None:
+                return
+            if self.exported is not None and self.device.type == "cpu":
+                try:
+                    self._session = onnx_session(self.exported(), self.threads)
+                except Exception as error:
+                    logger.warning("ONNX Runtime cannot run the detector, PyTorch will: %s", error)
+            if self._session is None:
+                net, _ = network(SERVER_PROPOSALS)
                 self._net = net.to(self.device)
-            return self._net
+            self._animals = animal_labels()
 
     @torch.inference_mode()
     def detect(self, image: Image.Image) -> list[Detection]:
-        net = self._load()
-        tensor = torch.from_numpy(np.array(image, dtype=np.uint8)).permute(2, 0, 1).float().div(255)
-        output = net([tensor.to(self.device)])[0]
-        animals = torch.isin(output["labels"].cpu(), self._animals)
-        return select(output["boxes"].cpu()[animals].numpy().astype(np.float32),
-                      output["scores"].cpu()[animals].numpy().astype(np.float32), image.width, image.height)
+        self.load()
+        pixels = np.asarray(image, dtype=np.uint8)
+        if self._session is not None:
+            tensor = np.ascontiguousarray(pixels.transpose(2, 0, 1), dtype=np.float32) / 255
+            try:
+                boxes, labels, scores = self._session.run(None, {"image": tensor}, RUN_OPTIONS)
+            except Fail as error:
+                if NO_REGION not in str(error):
+                    raise
+                return []
+        else:
+            tensor = torch.from_numpy(pixels.copy()).permute(2, 0, 1).float().div(255)
+            output = self._net([tensor.to(self.device)])[0]
+            boxes, labels, scores = (output[key].cpu().numpy() for key in ("boxes", "labels", "scores"))
+        animals = np.isin(labels, self._animals)
+        return select(boxes[animals].astype(np.float32), scores[animals].astype(np.float32), image.width, image.height)

@@ -1,4 +1,4 @@
-import { ACTIVE, h, refresh, store, watchJob, put } from "./core.js";
+import { ACTIVE, TOUCH, h, refresh, store, watchJob, put } from "./core.js";
 import herdView from "./herd.js";
 import liveView from "./live.js";
 import modelsView from "./models.js";
@@ -7,6 +7,8 @@ import trainView from "./train.js";
 
 const VIEWS = { test: testView, live: liveView, herd: herdView, models: modelsView, train: trainView };
 const view = document.getElementById("view");
+const banner = h("div", { class: "offline-banner", role: "status", hidden: true });
+view.before(banner);
 let cleanup;
 
 function route() {
@@ -34,12 +36,22 @@ function renderStatus() {
   );
 }
 
+function renderOffline() {
+  banner.hidden = !store.offline;
+  if (store.offline) {
+    put(banner, h("span", {}, `Serveur éteint ou hors de portée. Le Direct reconnaît quand même les vaches sur ${TOUCH ? "ce téléphone" : "cet appareil"}, avec le troupeau enregistré. `),
+      h("a", { href: "/offline" }, "Démarrer le serveur"));
+  }
+}
+
 store.subscribe(renderStatus);
+store.subscribe(renderOffline);
 window.addEventListener("hashchange", route);
 route();
 refresh("status").then(() => { if (store.status.training) watchJob(store.status.training); }).catch(() => {});
 
-// Shows the offline page (with its start button) instead of the browser's error when the server is off.
+// Shows the offline page (with its start button) instead of the browser's error when the server is off, and keeps
+// the app itself, the herd lists and the on-device runtime so that the Direct tab works without the server.
 navigator.serviceWorker?.register("/sw.js").catch(() => {});
 
 // The server switches itself off after 30 idle minutes. Back from a long break, a server that no longer

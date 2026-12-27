@@ -1,6 +1,37 @@
+import math
+
 import numpy as np
 
 TARGET_FALSE_ACCEPTS = 0.05
+# How sure the suggested threshold must be to name at most TARGET_FALSE_ACCEPTS of unknown cows.
+CONFIDENCE = 0.9
+
+
+def group_of(photo: dict) -> str:
+    """Frames of one clip (sources "<clip> · <seconds>s") form one group; any other photo is a group of its own.
+
+    Frames a second apart look almost alike: in an evaluation they must not vouch for each other.
+    """
+    clip, separator, _ = photo["source"].rpartition(" · ")
+    return f"{clip}@{photo['created_at'][:10]}" if separator else f"#{photo['id']}"
+
+
+def wilson(hits: int, total: int, z: float = 1.96) -> tuple[float, float] | None:
+    """95% confidence interval of a rate: with a few dozen queries, a rate alone says little."""
+    if not total:
+        return None
+    rate = hits / total
+    center = (rate + z * z / (2 * total)) / (1 + z * z / total)
+    spread = z * math.sqrt(rate * (1 - rate) / total + z * z / (4 * total * total)) / (1 + z * z / total)
+    return round(max(0.0, center - spread), 4), round(min(1.0, center + spread), 4)
+
+
+def _at_most(k: int, n: int, p: float) -> float:
+    """P(X <= k) for X ~ Binomial(n, p), in log space so large herds do not underflow."""
+    logs = [math.lgamma(n + 1) - math.lgamma(i + 1) - math.lgamma(n - i + 1) + i * math.log(p)
+            + (n - i) * math.log1p(-p) for i in range(k + 1)]
+    top = max(logs)
+    return min(1.0, math.exp(top) * sum(math.exp(value - top) for value in logs))
 
 
 def best_per_cow(similarities: np.ndarray, gallery_cows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -12,25 +43,37 @@ def best_per_cow(similarities: np.ndarray, gallery_cows: np.ndarray) -> tuple[np
     return cows, scores
 
 
-def suggest_threshold(impostor: np.ndarray, target: float = TARGET_FALSE_ACCEPTS) -> float:
-    """Lowest cutoff that lets at most `target` of unknown cows through."""
-    ordered = np.sort(impostor)[::-1]
-    allowed = int(np.floor(target * len(ordered)))
-    if allowed >= len(ordered):
+def suggest_threshold(impostor: np.ndarray, target: float = TARGET_FALSE_ACCEPTS,
+                      confidence: float = CONFIDENCE) -> float:
+    """Lowest cutoff that lets at most `target` of unknown cows through, with `confidence`.
+
+    Out of a few dozen impostor scores, the share above a cutoff is a rough estimate: letting exactly `target` of
+    them through misses the target about half the time. Fewer are allowed through, so few that even the
+    unluckiest plausible rate stays within the target (with under 45 scores at 5%, none at all).
+    """
+    ordered = np.sort(np.asarray(impostor))[::-1]
+    if not len(ordered) or target >= 1:
         return -1.0
+    allowed = 0
+    while allowed + 1 < len(ordered) and _at_most(allowed + 1, len(ordered), target) <= 1 - confidence:
+        allowed += 1
     return float(min(1.0, ordered[allowed] + 1e-4))
 
 
 def retrieval_report(queries: np.ndarray, query_cows: np.ndarray, gallery: np.ndarray,
-                     gallery_cows: np.ndarray, *, leave_one_out: bool = False) -> dict:
+                     gallery_cows: np.ndarray, *, leave_one_out: bool = False,
+                     query_groups: np.ndarray | None = None, gallery_groups: np.ndarray | None = None) -> dict:
     """Score each query against the gallery the same way recognition does.
 
     `genuine` is the best similarity to the query's own cow. `impostor` is the best similarity
-    to any other cow, which is what an unknown cow would score.
+    to any other cow, which is what an unknown cow would score. With groups (see group_of), a query
+    is never compared with photos of its own group, so the frames of a clip cannot vouch for each other.
     """
     similarities = queries @ gallery.T
     if leave_one_out:
         np.fill_diagonal(similarities, -np.inf)
+    if query_groups is not None and gallery_groups is not None:
+        similarities[np.asarray(query_groups)[:, None] == np.asarray(gallery_groups)[None, :]] = -np.inf
     cows, per_cow = best_per_cow(similarities, gallery_cows)
     genuine, impostor, correct, ranks, precisions = [], [], [], [], []
     for row, cow in enumerate(query_cows):
@@ -39,6 +82,8 @@ def retrieval_report(queries: np.ndarray, query_cows: np.ndarray, gallery: np.nd
             continue
         true_score = float(per_cow[row, column])
         others = np.delete(per_cow[row], column)
+        # Other cows whose photos are all in the query's own group cannot be compared: like no other cow at all.
+        others = others[np.isfinite(others)]
         best_other = float(others.max()) if others.size else -1.0
         rank = 1 + int((others > true_score).sum())
         valid = np.isfinite(similarities[row])
@@ -50,7 +95,8 @@ def retrieval_report(queries: np.ndarray, query_cows: np.ndarray, gallery: np.nd
         correct.append(rank == 1)
         ranks.append(rank)
     if not genuine:
-        raise ValueError("L'évaluation demande au moins une vache avec deux photos.")
+        raise ValueError("L'évaluation demande au moins une vache avec deux photos, prises à des moments différents : "
+                         "les images d'une même vidéo ne sont jamais comparées entre elles.")
     genuine_scores, impostor_scores = np.array(genuine), np.array(impostor)
     hit, rank = np.array(correct), np.array(ranks)
     threshold = suggest_threshold(impostor_scores)
@@ -58,6 +104,7 @@ def retrieval_report(queries: np.ndarray, query_cows: np.ndarray, gallery: np.nd
         "queries": len(genuine),
         "cows": int(len(cows)),
         "rank1": float((rank == 1).mean()),
+        "rank1_ci": wilson(int((rank == 1).sum()), len(rank)),
         "rank5": float((rank <= 5).mean()),
         "mAP": float(np.mean(precisions)),
         "threshold": round(threshold, 4),
@@ -86,7 +133,53 @@ def with_unknown_cows(report: dict, unknown_scores: np.ndarray) -> dict:
     }
 
 
+def herd_report(cow_ids: np.ndarray, vectors: np.ndarray, groups: np.ndarray,
+                queries: np.ndarray | None = None) -> dict:
+    """The herd evaluated on itself: each photo (those flagged in `queries`, by default all) against every photo
+    outside its group. A tuned model's training photos should not be queries: it has learned them by heart."""
+    queries = np.ones(len(cow_ids), dtype=bool) if queries is None else np.asarray(queries, dtype=bool)
+    if len(cow_ids) and not queries.any():
+        raise ValueError("Toutes les photos du troupeau ont servi à entraîner ce modèle : ajoutez-en de nouvelles "
+                         "pour l'évaluer.")
+    groups = np.asarray(groups)
+    report = retrieval_report(vectors[queries], cow_ids[queries], vectors, cow_ids,
+                              query_groups=groups[queries], gallery_groups=groups)
+    sizes = dict(zip(*np.unique(groups, return_counts=True)))
+    return {**report, "clip_photos": int(sum(sizes[group] > 1 for group in groups[queries])),
+            "training_photos": int((~queries).sum())}
+
+
+def herd_health(cow_ids: np.ndarray, vectors: np.ndarray, groups: np.ndarray) -> list[dict]:
+    """Per cow, what may hold its recognition back: few photos, views all from one clip, and photos that look more
+    like another cow than like the cow's own photos (each photo compared only with photos outside its group)."""
+    groups = np.asarray(groups)
+    similarities = vectors @ vectors.T
+    similarities[groups[:, None] == groups[None, :]] = -np.inf
+    report = []
+    for cow in np.unique(cow_ids):
+        rows = np.flatnonzero(cow_ids == cow)
+        own = cow_ids == cow
+        misses: dict[int, int] = {}
+        closest, closest_score = None, -np.inf
+        for row in rows:
+            others = np.where(own, -np.inf, similarities[row])
+            column = int(np.argmax(others))
+            if not np.isfinite(others[column]):
+                continue
+            if others[column] > closest_score:
+                closest, closest_score = int(cow_ids[column]), float(others[column])
+            mine = similarities[row, own].max()
+            if np.isfinite(mine) and others[column] > mine:
+                misses[int(cow_ids[column])] = misses.get(int(cow_ids[column]), 0) + 1
+        report.append({
+            "cow_id": int(cow), "photos": len(rows), "clips": len(set(groups[rows].tolist())),
+            "misses": sum(misses.values()), "confused_with": max(misses, key=misses.get) if misses else None,
+            "closest": closest, "closest_score": round(closest_score, 4) if closest is not None else None,
+        })
+    return report
+
+
 def summary(report: dict) -> dict:
-    keys = ("queries", "cows", "rank1", "rank5", "mAP", "threshold", "identification_rate", "false_accept_rate",
-            "unknown_queries", "open_set_accuracy")
+    keys = ("queries", "cows", "rank1", "rank1_ci", "rank5", "mAP", "threshold", "identification_rate",
+            "false_accept_rate", "unknown_queries", "open_set_accuracy", "clip_photos", "training_photos")
     return {key: report[key] for key in keys if key in report}

@@ -14,7 +14,7 @@ from vache_id.media import fingerprint
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cows (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    name TEXT UNIQUE COLLATE NOCASE,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS photos (
@@ -45,6 +45,27 @@ CREATE TABLE IF NOT EXISTS embeddings (
     PRIMARY KEY (model_id, photo_id)
 );
 CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""
+# Cows found by a census or a test before anyone gave them their number: their name stays NULL in the database.
+UNNAMED = "Sans numéro #"
+COW_COLUMNS = f"""
+    c.id, COALESCE(c.name, '{UNNAMED}' || c.id) AS name, c.name IS NULL AS unnamed, c.created_at,
+    COUNT(p.id) AS photos, MIN(p.id) AS cover_id
+"""
+# Databases created before unnamed cows: rebuild the table without NOT NULL (SQLite cannot drop it in place).
+NULLABLE_NAMES = """
+PRAGMA foreign_keys = OFF;
+BEGIN;
+CREATE TABLE cows_nullable (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE COLLATE NOCASE,
+    created_at TEXT NOT NULL
+);
+INSERT INTO cows_nullable (id, name, created_at) SELECT id, name, created_at FROM cows;
+DROP TABLE cows;
+ALTER TABLE cows_nullable RENAME TO cows;
+COMMIT;
+PRAGMA foreign_keys = ON;
 """
 
 
@@ -83,6 +104,10 @@ class Library:
             db.executescript(SCHEMA)
             if "box" not in {row["name"] for row in db.execute("PRAGMA table_info(photos)")}:
                 db.execute("ALTER TABLE photos ADD COLUMN box TEXT")
+            nullable = all(not row["notnull"] for row in db.execute("PRAGMA table_info(cows)") if row["name"] == "name")
+        if not nullable:
+            with closing(sqlite3.connect(self.path, timeout=30)) as db:
+                db.executescript(NULLABLE_NAMES)
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -92,27 +117,31 @@ class Library:
             with db:
                 yield db
 
+    @staticmethod
+    def _cow(row: sqlite3.Row) -> dict:
+        return {**dict(row), "unnamed": bool(row["unnamed"])}
+
     def cows(self) -> list[dict]:
+        """Named cows by name, then the unnamed ones, newest first."""
         with self.connect() as db:
-            rows = db.execute("""
-                SELECT c.id, c.name, c.created_at, COUNT(p.id) AS photos, MIN(p.id) AS cover_id
-                FROM cows c LEFT JOIN photos p ON p.cow_id = c.id
-                GROUP BY c.id ORDER BY c.name COLLATE NOCASE
+            rows = db.execute(f"""
+                SELECT {COW_COLUMNS} FROM cows c LEFT JOIN photos p ON p.cow_id = c.id
+                GROUP BY c.id ORDER BY c.name IS NULL, c.name COLLATE NOCASE, c.id DESC
             """)
-            return [dict(row) for row in rows]
+            return [self._cow(row) for row in rows]
 
     def cow(self, cow_id: int) -> dict:
         with self.connect() as db:
-            row = db.execute("""
-                SELECT c.id, c.name, c.created_at, COUNT(p.id) AS photos, MIN(p.id) AS cover_id
-                FROM cows c LEFT JOIN photos p ON p.cow_id = c.id WHERE c.id = ? GROUP BY c.id
+            row = db.execute(f"""
+                SELECT {COW_COLUMNS} FROM cows c LEFT JOIN photos p ON p.cow_id = c.id WHERE c.id = ? GROUP BY c.id
             """, (cow_id,)).fetchone()
         if row is None:
             raise NotFound("Cette vache n'existe plus.")
-        return dict(row)
+        return self._cow(row)
 
-    def create_cow(self, name: str) -> dict:
-        name = _clean_name(name)
+    def create_cow(self, name: str | None) -> dict:
+        """A cow with its name (ear tag number), or an unnamed one when `name` is None."""
+        name = None if name is None else _clean_name(name)
         try:
             with self.connect() as db:
                 cow_id = db.execute(
@@ -122,15 +151,39 @@ class Library:
             raise Conflict(f"Une vache nommée '{name}' existe déjà.") from error
         return self.cow(cow_id)
 
-    def rename_cow(self, cow_id: int, name: str) -> dict:
+    def rename_cow(self, cow_id: int, name: str, merge: bool = False) -> dict:
+        """Name a cow. When another cow already has the name, `merge` makes them one cow under that name."""
         name = _clean_name(name)
-        try:
-            with self.connect() as db:
-                if db.execute("UPDATE cows SET name = ? WHERE id = ?", (name, cow_id)).rowcount == 0:
-                    raise NotFound("Cette vache n'existe plus.")
-        except sqlite3.IntegrityError as error:
-            raise Conflict(f"Une vache nommée '{name}' existe déjà.") from error
+        with self.connect() as db:
+            if db.execute("SELECT 1 FROM cows WHERE id = ?", (cow_id,)).fetchone() is None:
+                raise NotFound("Cette vache n'existe plus.")
+            other = db.execute("SELECT id FROM cows WHERE name = ? AND id != ?", (name, cow_id)).fetchone()
+            if other is None:
+                db.execute("UPDATE cows SET name = ? WHERE id = ?", (name, cow_id))
+            elif merge:
+                self._merge(db, cow_id, other[0])
+                cow_id = other[0]
+            else:
+                raise Conflict(f"Une vache nommée '{name}' existe déjà.")
         return self.cow(cow_id)
+
+    def merge_cows(self, cow_id: int, into: int) -> dict:
+        """Move every photo of `cow_id` to `into` and delete `cow_id`: two records of the same cow become one."""
+        if cow_id == into:
+            raise LibraryError("Choisissez une autre vache.")
+        with self.connect() as db:
+            if db.execute("SELECT COUNT(*) FROM cows WHERE id IN (?, ?)", (cow_id, into)).fetchone()[0] != 2:
+                raise NotFound("Cette vache n'existe plus.")
+            self._merge(db, cow_id, into)
+        return self.cow(into)
+
+    @staticmethod
+    def _merge(db: sqlite3.Connection, cow_id: int, into: int) -> None:
+        # An unnamed cow merged with a named one takes its name, whichever way round the merge goes.
+        name = db.execute("SELECT name FROM cows WHERE id = ?", (cow_id,)).fetchone()[0]
+        db.execute("UPDATE photos SET cow_id = ? WHERE cow_id = ?", (into, cow_id))
+        db.execute("DELETE FROM cows WHERE id = ?", (cow_id,))
+        db.execute("UPDATE cows SET name = COALESCE(name, ?) WHERE id = ?", (name, into))
 
     def delete_cow(self, cow_id: int) -> None:
         with self.connect() as db:
@@ -141,8 +194,8 @@ class Library:
             self._remove_photo_files(photo_id)
 
     def photos(self, cow_id: int | None = None) -> list[dict]:
-        query = """
-            SELECT p.id, p.cow_id, c.name AS cow, p.fingerprint, p.width, p.height, p.source, p.created_at, p.box
+        query = f"""
+            SELECT p.id, p.cow_id, COALESCE(c.name, '{UNNAMED}' || c.id) AS cow, p.fingerprint, p.width, p.height, p.source, p.created_at, p.box
             FROM photos p JOIN cows c ON c.id = p.cow_id
         """
         with self.connect() as db:
@@ -194,6 +247,31 @@ class Library:
             raise
         return {"id": photo_id, "cow_id": cow_id, "width": image.width, "height": image.height, "source": source,
                 "box": box}
+
+    def enroll(self, cow_id: int | None, views: list[tuple[Image.Image, str]]) -> dict:
+        """Store cropped views of one cow as its photos; `cow_id` None makes them a new, unnamed cow.
+
+        A new cow whose views are all already in the herd is not kept: then "cow" is None.
+        """
+        created = cow_id is None
+        if created:
+            cow_id = self.create_cow(None)["id"]
+        added = duplicates = 0
+        try:
+            for image, source in views:
+                # Each view is already cropped to its cow, so the whole image is the cow.
+                if self.add_photo(cow_id, image, source, [0, 0, image.width, image.height]) is None:
+                    duplicates += 1
+                else:
+                    added += 1
+        except BaseException:
+            if created:
+                self.delete_cow(cow_id)
+            raise
+        if created and not added:
+            self.delete_cow(cow_id)
+            return {"cow": None, "added": 0, "duplicates": duplicates}
+        return {"cow": self.cow(cow_id), "added": added, "duplicates": duplicates}
 
     def move_photo(self, photo_id: int, cow_id: int) -> None:
         with self.connect() as db:

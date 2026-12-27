@@ -18,7 +18,9 @@
     form { background: #f5f5f7; border-radius: 22px; padding: 24px; display: grid; gap: 12px; }
     input { font: inherit; padding: 12px 14px; border: 1px solid #d2d2d7; border-radius: 12px; }
     button { font: inherit; font-weight: 600; padding: 12px; border: 0; border-radius: 980px; background: #0071e3; color: #fff; }
+    button.secondary { background: #e8e8ed; color: #1d1d1f; }
     button:disabled { opacity: 0.5; }
+    .hint { font-size: 14px; }
     .error { color: #e30000; }
     [hidden] { display: none !important; }
   </style>
@@ -31,7 +33,9 @@
     <form id="start" hidden>
       <input type="password" name="password" placeholder="Mot de passe" autocomplete="current-password">
       <p class="error" hidden></p>
-      <button type="submit">Démarrer le serveur</button>
+      <button type="submit" value="normal">Démarrer le serveur</button>
+      <button type="submit" value="boost" class="secondary">Démarrer en mode puissant</button>
+      <p class="hint">Le mode puissant (8 processeurs au lieu de 2) sert à entraîner un modèle : environ 0,35 $ de l'heure au lieu de 0,02 $, et il s'éteint après 15 minutes sans utilisation au lieu de 30.</p>
     </form>
   </main>
   <script>
@@ -41,7 +45,7 @@
     const form = document.querySelector("#start");
     const password = form.elements.password;
     const error = form.querySelector(".error");
-    const button = form.querySelector("button");
+    const buttons = form.querySelectorAll("button");
     let token = localStorage.getItem(KEY);
 
     function showForm() {
@@ -66,25 +70,28 @@
 
     async function waitForServer() {
       while (!(await answers())) await new Promise((resolve) => setTimeout(resolve, 4000));
-      location.reload();
+      // Opened at its own address (the app links to it when the server is off), reloading would only show it again.
+      if (location.pathname === "/offline") location.replace("/");
+      else location.reload();
     }
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      button.disabled = true;
+      const mode = event.submitter?.value || "normal";
+      buttons.forEach((button) => { button.disabled = true; });
       error.hidden = true;
       try {
         let response;
         try {
           response = await fetch(`${WAKE}/?api=1`, {
-            method: "POST", body: new URLSearchParams(token ? { token } : { password: password.value }),
+            method: "POST", body: new URLSearchParams(token ? { token, mode } : { password: password.value, mode }),
           });
         } catch {
           throw new Error(navigator.onLine ? "La page de réveil ne répond pas. Réessayez." : "Pas de connexion internet.");
         }
-        const result = await response.json();
+        const result = await response.json().catch(() => ({}));
         if (!response.ok) {
-          if (token) {
+          if (response.status === 401 && token) {
             // The password changed since: ask for it again.
             token = null;
             localStorage.removeItem(KEY);
@@ -96,12 +103,16 @@
         localStorage.setItem(KEY, token);
         if (result.state === "stopping") throw new Error("Le serveur est en train de s'arrêter. Réessayez dans une minute.");
         form.hidden = true;
-        status.textContent = "Le serveur s'allume… Comptez environ une minute, la page s'ouvrira toute seule.";
+        // A server that is already on keeps its mode.
+        const where = result.mode === "boost" ? " en mode puissant" : mode === "boost" ? " en mode normal" : "";
+        status.textContent = result.state === "running"
+          ? `Le serveur est déjà allumé${where} : la page s'ouvrira dès que l'application répondra.`
+          : `Le serveur s'allume${where}… Comptez environ une minute, la page s'ouvrira toute seule.`;
       } catch (failure) {
         error.textContent = failure.message;
         error.hidden = false;
       } finally {
-        button.disabled = false;
+        buttons.forEach((button) => { button.disabled = false; });
       }
     });
 

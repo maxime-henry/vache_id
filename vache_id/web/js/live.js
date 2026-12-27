@@ -1,7 +1,7 @@
 import {
-  DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, button, cowColor, decide, empty, h, hero, ndjson, photoUrl,
+  DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, button, cowColor, date, decide, empty, h, hero, ndjson, photoUrl,
   progress, put, refresh, score, segmented, store, tip, toast } from "./core.js";
-import { prepare, release } from "./ondevice.js";
+import { keepGallery, keptGallery, prepare, release } from "./ondevice.js";
 
 // Frames are shrunk before upload: plenty for the detector, light on Wi-Fi.
 const MAX_SIDE = 720;
@@ -12,6 +12,10 @@ const MIN_INTERVAL = 150;
 const DEVICE_INTERVAL = 40;
 const RETRIES = 3;
 const LISTED = 12;
+// Guidance on the video: "no cow" only after this many empty frames in a row, so a missed frame does not flicker it,
+// and "keep filming" until a cow not yet named has this many good views.
+const MISSED_FRAMES = 3;
+const STEADY_FRAMES = 5;
 const COMPUTE_KEY = "vache-id-live-compute";
 const HERE = TOUCH ? "le téléphone" : "cet appareil";
 
@@ -31,7 +35,9 @@ function cameraError(error) {
 export default function liveView(root, modelParam) {
   const state = {
     modelId: null, facing: "environment", running: false, generation: 0, session: null, gallery: null,
-    stream: null, wakeLock: null, tracks: new Map(), visible: new Set(), rate: null, elapsed: null, error: null,
+    stream: null, wakeLock: null, tracks: new Map(), visible: new Set(), rate: null, elapsed: null, error: null, missed: 0,
+    // When the herd comes from the phone itself (server off): when it was kept.
+    kept: null,
     // Where frames are analyzed: "device" (this phone, see ondevice.js) or "server". WebGPU makes the phone fast.
     compute: localStorage.getItem(COMPUTE_KEY) ?? (navigator.gpu ? "device" : "server"), local: null,
   };
@@ -42,8 +48,9 @@ export default function liveView(root, modelParam) {
   const boxes = h("div", { class: "live-boxes" });
   const boxNodes = new Map();
   const badge = h("div", { class: "live-badge" });
+  const hint = h("div", { class: "live-hint", role: "status" });
   const cover = h("div", { class: "live-cover" });
-  const stage = h("div", { class: "live-stage idle" }, video, boxes, badge, cover);
+  const stage = h("div", { class: "live-stage idle" }, video, boxes, badge, hint, cover);
   const toolbar = h("div", { class: "toolbar card" });
   const controls = h("div", { class: "row" });
   const rate = h("span", { class: "caption live-rate" });
@@ -125,7 +132,7 @@ export default function liveView(root, modelParam) {
   function renderRate() {
     const where = state.local ? `sur ${HERE} (${state.local.hardware})` : "sur le serveur";
     rate.textContent = state.running && state.rate
-      ? `${state.rate.toFixed(1)} ${state.rate < 2 ? "image" : "images"}/s · analyse ${state.elapsed} ms ${where}`
+      ? `${state.rate.toFixed(1)} ${state.rate < 2 ? "image" : "images"}/s · analyse ${state.elapsed} ms ${where}${state.kept ? ` · troupeau enregistré le ${date(state.kept)}` : ""}`
       : "";
   }
 
@@ -179,7 +186,9 @@ export default function liveView(root, modelParam) {
         const result = outcome(cow);
         return h("div", { class: `live-cow ${result}${visible ? "" : " away"}` },
           h("i", { style: { background: cowColor(cow.track) } }),
-          best ? h("img", { src: photoUrl(best.photo_id), alt: "" }) : h("span", { class: "live-thumb" }),
+          // Offline, a thumbnail never shown before is not on the phone.
+          best ? h("img", { src: photoUrl(best.photo_id), alt: "", onError: (event) => event.target.replaceWith(h("span", { class: "live-thumb" })) })
+            : h("span", { class: "live-thumb" }),
           h("div", { class: "live-cow-body" },
             h("strong", {}, label(cow)),
             h("span", { class: "caption" },
@@ -188,18 +197,35 @@ export default function liveView(root, modelParam) {
       }));
   }
 
+  // What to do so the cows in view can be recognized: the weaknesses come from detection.weakness() (or ondevice.js).
+  function advice(cows) {
+    if (!cows.length) return state.missed >= MISSED_FRAMES ? "Aucune vache repérée : approchez-vous et cadrez une vache entière." : null;
+    if (cows.some((cow) => !cow.weakness)) {
+      const waiting = cows.filter((cow) => !cow.weakness && outcome(cow) !== "known" && cow.good_frames < STEADY_FRAMES);
+      return waiting.length ? "Restez sur la vache quelques secondes : sa reconnaissance se précise." : null;
+    }
+    const flaws = new Set(cows.map((cow) => cow.weakness));
+    if (flaws.has("trop petite")) return "Approchez-vous : la vache est trop petite dans l'image.";
+    if (flaws.has("coupée par le bord")) return "Reculez ou recentrez : la vache sort de l'image.";
+    return "Vue difficile : filmez la vache de côté, entière, avec plus de lumière.";
+  }
+
   function show(result) {
     state.elapsed = result.elapsed;
     state.visible = new Set(result.cows.map((cow) => cow.track));
+    state.missed = result.cows.length ? 0 : state.missed + 1;
     for (const cow of result.cows) state.tracks.set(cow.track, { cow, last: result.index });
     renderBoxes(result.cows);
     renderBadge();
     renderList();
+    hint.textContent = advice(result.cows) ?? "";
   }
 
   function clearTracks() {
     state.tracks.clear();
     state.visible.clear();
+    state.missed = 0;
+    hint.textContent = "";
     renderBoxes([]);
     renderList();
   }
@@ -241,13 +267,13 @@ export default function liveView(root, modelParam) {
     if (id) fetch(`/api/live/${id}`, { method: "DELETE", keepalive: true }).catch(() => {});
   }
 
-  // Fetch the herd's embeddings and load the models on the phone (downloaded the first time only).
-  async function openLocal(generation) {
+  // Fetch the herd's embeddings from the server (the latest herd is also kept on the phone, see keepGallery).
+  async function fetchGallery(generation) {
     const form = new FormData();
     form.append("model_id", state.modelId);
     let gallery = null;
     for await (const event of ndjson("/live/gallery", form)) {
-      if (generation !== state.generation) return false;
+      if (generation !== state.generation) return null;
       if (event.type === "locating" || event.type === "indexing") {
         const text = event.type === "locating" ? "Détection sur les photos du troupeau" : "Indexation du troupeau";
         setBadge(progress(event.done / Math.max(event.total, 1), `${text} · ${event.done} sur ${event.total}`));
@@ -258,6 +284,29 @@ export default function liveView(root, modelParam) {
       }
     }
     if (!gallery) throw new Error("Le serveur n'a pas envoyé le troupeau.");
+    await keepGallery(state.modelId, gallery);
+    return gallery;
+  }
+
+  // Load the models on the phone (downloaded the first time only) with the herd from the server, or, when the server
+  // is off or out of reach, with the herd kept on the phone the last time.
+  async function openLocal(generation) {
+    let gallery = null;
+    state.kept = null;
+    if (!store.offline) {
+      try {
+        gallery = await fetchGallery(generation);
+      } catch (error) {
+        // A TypeError is no answer at all: the server is off or the network is gone.
+        if (!(error instanceof TypeError)) throw error;
+      }
+      if (generation !== state.generation) return false;
+    }
+    if (!gallery) {
+      gallery = await keptGallery(state.modelId);
+      if (!gallery) throw new Error(`Aucun troupeau enregistré sur ${HERE} pour ce modèle : lancez une fois le Direct avec le serveur allumé.`);
+      state.kept = gallery.kept_at;
+    }
     const local = await prepare(gallery, (label, fraction) => {
       if (generation === state.generation) setBadge(fraction == null ? `${label}…` : progress(fraction, label));
     });
@@ -269,14 +318,16 @@ export default function liveView(root, modelParam) {
     return true;
   }
 
-  // Analyze on the phone when asked, and fall back to the server when the phone cannot.
+  // Analyze on the phone when asked, and fall back to the server when the phone cannot. Without the server, the
+  // phone is the only option.
   async function connect(generation) {
     state.local = null;
-    if (state.compute === "device") {
+    if (state.compute === "device" || store.offline) {
       try {
         return await openLocal(generation);
       } catch (error) {
         if (generation !== state.generation) return false;
+        if (store.offline) throw error;
         toast(`Analyse sur ${HERE} impossible (${error.message}) : les images partent au serveur.`, "error");
         state.compute = "server";
         renderToolbar();
@@ -286,6 +337,10 @@ export default function liveView(root, modelParam) {
   }
 
   async function fallBack(generation, error) {
+    if (store.offline) {
+      fail(`Analyse sur ${HERE} interrompue : ${error.message}`);
+      return false;
+    }
     toast(`Analyse sur ${HERE} interrompue (${error.message}) : les images partent au serveur.`, "error");
     state.local = null;
     state.compute = "server";

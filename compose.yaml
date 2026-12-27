@@ -1,6 +1,9 @@
 # Production stack used by deploy/aws.ps1. Settings come from .env (a copy of deploy/.env).
 services:
   app:
+    # Built by GitHub Actions (.github/workflows/image.yml): deploy/aws.ps1 sets the tag of the image built
+    # from the deployed code, or "local" when it has to build it here instead.
+    image: ghcr.io/maxime-henry/vache_id:${VACHE_ID_IMAGE_TAG:-latest}
     build: .
     restart: unless-stopped
     environment:

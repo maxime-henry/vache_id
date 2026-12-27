@@ -2,7 +2,8 @@
 
 The ReID models and the cow detector are exported to ONNX, and onnxruntime-web runs them (WebGPU, or the CPU
 through WebAssembly). Everything is prepared once on the server and kept in `root`: the phone then downloads
-these files once and keeps them in its cache.
+these files once and keeps them in its cache. The server runs the same exports with ONNX Runtime (vache_id.engine,
+vache_id.detection): faster than PyTorch on its CPU.
 """
 import base64
 import hashlib
@@ -102,9 +103,9 @@ def _blocks(height: int, width: int) -> torch.Tensor:
     return image
 
 
-def export_detector(path: Path) -> None:
+def export_detector(path: Path, proposals: int = PHONE_PROPOSALS) -> None:
     # torch.export cannot follow the detector's data-dependent steps: it goes through the TorchScript exporter.
-    net, _ = network(PHONE_PROPOSALS)
+    net, _ = network(proposals)
     example = _blocks(*TRACE_SIZE)
     _save(lambda file: torch.onnx.export(
         net, ([example],), file, input_names=["image"], output_names=["boxes", "labels", "scores"], dynamo=False,
@@ -152,11 +153,13 @@ class OnDevice:
                 export_reid(load_checkpoint(checkpoint)[0], path)
         return path
 
-    def detector(self) -> Path:
-        path = self.root / f"detector.v{FORMAT}.onnx"
+    def detector(self, proposals: int = PHONE_PROPOSALS) -> Path:
+        """The detector for phones, or with another number of region proposals the one the server runs."""
+        suffix = "" if proposals == PHONE_PROPOSALS else f"-{proposals}"
+        path = self.root / f"detector{suffix}.v{FORMAT}.onnx"
         with self._lock(path.name):
             if not path.exists():
-                export_detector(path)
+                export_detector(path, proposals)
         return path
 
     def runtime(self, name: str) -> Path:

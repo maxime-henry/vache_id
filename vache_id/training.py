@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from torch import nn
 
 from vache_id.engine import Engine, embed
-from vache_id.evaluation import best_per_cow, retrieval_report, summary, with_unknown_cows
+from vache_id.evaluation import best_per_cow, group_of, retrieval_report, summary, with_unknown_cows
 from vache_id.library import Library
 from vache_id.networks import TRAIN_SIZE, load_checkpoint, save_checkpoint, train_transform
 
@@ -34,6 +34,8 @@ class TrainingSettings(BaseModel):
     holdout: float = Field(0.25, ge=0, le=0.5)
     unknown_cows: float = Field(0.2, ge=0, le=0.5)
     seed: int = Field(0, ge=0)
+    # Early stopping: end training after this many epochs without progress on the held-out photos (0: never).
+    patience: int = Field(3, ge=0, le=100)
 
 
 class Cancelled(Exception):
@@ -48,7 +50,7 @@ class Job:
         self._lock = threading.Lock()
         self._state = {
             "id": self.id, "settings": settings.model_dump(), "status": "queued", "phase": "En attente de démarrage",
-            "step": 0, "steps": 0, "losses": [], "epochs": [], "baseline": None, "split": None,
+            "step": 0, "steps": 0, "losses": [], "epochs": [], "baseline": None, "split": None, "stopped_early": False,
             "error": None, "model_id": None, "created_at": time.time(), "started_at": None,
             "finished_at": None, "version": 0,
         }
@@ -82,12 +84,16 @@ class Job:
             return state
 
 
-def split_photos(photos: list[dict], holdout: float, unknown_cows: float,
-                 seed: int) -> tuple[list[dict], list[dict], list[dict]]:
+def split_photos(photos: list[dict], holdout: float, unknown_cows: float, seed: int,
+                 learned: frozenset[int] = frozenset()) -> tuple[list[dict], list[dict], list[dict]]:
     """Split into training photos, held-out photos of trained cows, and photos of cows kept out entirely.
 
     Cows kept out entirely stand in for cows that are not in the herd, so the threshold can be
-    calibrated on identities the model has never seen.
+    calibrated on identities the model has never seen. Frames of one clip (see group_of) stay on the
+    same side: held out next to their own clip, they would only measure how well the model remembers it.
+    A cow with two clips or more has at least one held out, the one nearest `holdout` of her photos, as long as
+    two photos are left to train on. Photos in `learned` (those the starting model was trained on) are never held
+    out. Without any held-out photo, no cow is kept out either: nothing would measure them.
     """
     rng = random.Random(seed)
     by_cow = defaultdict(list)
@@ -95,16 +101,36 @@ def split_photos(photos: list[dict], holdout: float, unknown_cows: float,
         by_cow[photo["cow_id"]].append(photo)
     cows = sorted(by_cow)
     trainable = [cow for cow in cows if len(by_cow[cow]) >= 2]
-    unknown = set(rng.sample(cows, max(0, min(len(trainable) - 2, math.floor(len(cows) * unknown_cows)))))
+    unseen = [cow for cow in cows if not any(photo["id"] in learned for photo in by_cow[cow])]
+    count = max(0, min(len(trainable) - 2, math.floor(len(cows) * unknown_cows), len(unseen)))
+    unknown = set(rng.sample(unseen, count))
     train, validation = [], []
     for cow_id in cows:
         if cow_id in unknown:
             continue
-        items = sorted(by_cow[cow_id], key=lambda photo: photo["id"])
-        rng.shuffle(items)
-        held = max(0, min(len(items) - 2, round(len(items) * holdout)))
-        validation += items[:held]
-        train += items[held:]
+        groups = defaultdict(list)
+        for photo in sorted(by_cow[cow_id], key=lambda photo: photo["id"]):
+            groups[group_of(photo)].append(photo)
+        clips = list(groups.values())
+        rng.shuffle(clips)
+        total = len(by_cow[cow_id])
+        target = min(total - 2, round(total * holdout))
+        held: list[dict] = []
+        while target > 0 and len(held) < target:
+            fits = [clip for clip in clips if total - len(held) - len(clip) >= 2 and len(clips) > 1
+                    and not any(photo["id"] in learned for photo in clip)]
+            if not fits:
+                break
+            clip = min(fits, key=lambda clip: abs(len(held) + len(clip) - target))
+            if held and abs(len(held) + len(clip) - target) >= abs(len(held) - target):
+                break
+            held += clip
+            clips.remove(clip)
+        validation += held
+        train += [photo for clip in clips for photo in clip]
+    if not validation:
+        train += [photo for cow in sorted(unknown) for photo in by_cow[cow]]
+        unknown = set()
     return train, validation, [photo for cow in sorted(unknown) for photo in by_cow[cow]]
 
 
@@ -121,6 +147,25 @@ def _load(library: Library, photo: dict) -> Image.Image:
     return library.photo_image(photo).resize((TRAIN_SIZE, TRAIN_SIZE), Image.Resampling.BILINEAR)
 
 
+def prepare_split(library: Library, settings: TrainingSettings) -> tuple[list[dict], list[dict], list[dict], frozenset[int]]:
+    """split_photos() of the herd, keeping the photos the starting model was trained on (returned last) to train on."""
+    learned = frozenset(library.model(settings.base_model_id)["metrics"].get("training_photo_ids") or [])
+    return (*split_photos(library.photos(), settings.holdout, settings.unknown_cows, settings.seed, learned), learned)
+
+
+def describe_split(train: list[dict], validation: list[dict], unknown: list[dict]) -> dict:
+    counts = defaultdict(int)
+    for photo in train:
+        counts[photo["cow_id"]] += 1
+    return {"cows": sum(1 for count in counts.values() if count >= 2), "train": len(train),
+            "validation": len(validation), "unknown_cows": len({photo["cow_id"] for photo in unknown}),
+            "unknown": len(unknown)}
+
+
+def steps_per_epoch(train: int, settings: TrainingSettings) -> int:
+    return max(1, math.ceil(train / (settings.cows_per_batch * settings.photos_per_cow)))
+
+
 def run(job: Job, engine: Engine) -> None:
     settings = job.settings
     library, device = engine.library, engine.device
@@ -130,9 +175,7 @@ def run(job: Job, engine: Engine) -> None:
             if job.cancelled.is_set():
                 raise Cancelled()
         job.update(phase="Chargement des photos")
-        train, validation, unknown = split_photos(
-            library.photos(), settings.holdout, settings.unknown_cows, settings.seed
-        )
+        train, validation, unknown, learned = prepare_split(library, settings)
         by_cow = defaultdict(list)
         for photo in train:
             by_cow[photo["cow_id"]].append(photo)
@@ -140,8 +183,7 @@ def run(job: Job, engine: Engine) -> None:
         if len(eligible) < 2:
             raise ValueError("L'entraînement demande au moins deux vaches avec deux photos chacune.")
         images = {photo["id"]: _load(library, photo) for photo in train + validation + unknown}
-        job.update(split={"cows": len(eligible), "train": len(train), "validation": len(validation),
-                          "unknown_cows": len({photo["cow_id"] for photo in unknown}), "unknown": len(unknown)})
+        job.update(split=describe_split(train, validation, unknown))
 
         job.update(phase="Chargement du modèle de départ")
         base = library.model(settings.base_model_id)
@@ -171,7 +213,7 @@ def run(job: Job, engine: Engine) -> None:
             module.requires_grad_(True)
             parameters += list(module.parameters())
         optimizer = torch.optim.AdamW(parameters, lr=settings.learning_rate, weight_decay=1e-4)
-        per_epoch = max(1, math.ceil(len(train) / (settings.cows_per_batch * settings.photos_per_cow)))
+        per_epoch = steps_per_epoch(len(train), settings)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=per_epoch * settings.epochs)
         job.update(steps=per_epoch * settings.epochs)
 
@@ -218,6 +260,9 @@ def run(job: Job, engine: Engine) -> None:
             if best_score is None or score > best_score:
                 best_score, best_epoch = score, epoch
                 best_state = {key: value.detach().cpu().clone() for key, value in net.state_dict().items()}
+            elif metrics and settings.patience and epoch - best_epoch >= settings.patience and epoch < settings.epochs:
+                job.update(stopped_early=True, steps=job.snapshot()["step"])
+                break
 
         job.update(phase="Enregistrement du modèle")
         net.load_state_dict(best_state)
@@ -227,7 +272,10 @@ def run(job: Job, engine: Engine) -> None:
             name=settings.name, backbone=meta["backbone"], embed_dim=meta["embed_dim"], parent_id=base["id"],
             settings=settings.model_dump(),
             metrics={"baseline": history["baseline"], "best_epoch": best_epoch,
-                     "epochs": history["epochs"], "split": history["split"]},
+                     "epochs": history["epochs"], "split": history["split"],
+                     # Evaluations of this model leave these photos out of the queries: it has learned them, and so
+                     # had its starting model.
+                     "training_photo_ids": sorted(learned | {photo["id"] for photo in train})},
             threshold=best.get("threshold"),
             write=lambda path: save_checkpoint(net, path, **meta),
         )

@@ -60,10 +60,18 @@ picture. **Calcul** chooses where frames are analyzed:
   herd's embeddings and the models, exported to ONNX on first use (weights stored in
   float16: about 40 MB for the detector, 45 MB for a ViT-S model) and kept in the phone's
   cache. Results match the server's: same detector, scoring 100 region proposals instead
-  of 1,000, and embeddings within 0.0005 cosine of the computer's. If the phone cannot
+  of the server's 300, and embeddings within 0.0005 cosine of the computer's. If the phone cannot
   (no WebAssembly, out of memory...), the page switches to the server on its own.
 - **Serveur**: the phone sends a frame to the computer as soon as the previous one is
   analyzed, as before.
+
+Once **Téléphone** has run with the server on, the phone keeps the app, the models and the
+herd it received: when the server is off or out of reach (at the barn, or switched off to
+save money), the app still opens, says so in an orange banner with a **Démarrer le serveur**
+link, and **Direct** recognizes the cows with the herd as it was last received (its date is
+shown next to the frame rate). Herd changes, tests and training still need the server.
+While filming, a line on the picture says what to do when no cow can be recognized well:
+come closer, step back, film the cow whole and from the side, or keep filming a few seconds.
 
 The first on-device start needs the computer to reach the internet once: it downloads
 onnxruntime-web from npm (version pinned, checked against its SHA-512).
@@ -111,40 +119,87 @@ computer must stay on and awake. `tailscale serve reset` stops publishing.
 #### On an AWS server, switched on only when needed
 
 `deploy\aws.ps1` runs the app on a small EC2 server (`t4g.small`: 2 vCPU, 2 GB) with a real
-HTTPS address and a password. Switched off, only its 16 GB disk and its fixed IP are billed
-(about $5 a month); switched on, it costs about 2 cents an hour, up to about 8 cents while
-the live camera or training keeps both CPUs busy (T4g CPU credits). The server switches itself
-off after 30 minutes without a signed-in request (bots probing the address do not count).
-Training there is slow (2 CPUs): train on the computer and send the result with `push-data`.
+HTTPS address and a password. Switched off, only its 16 GB disk is billed (about $1.50 a
+month); switched on, it costs about 2.5 cents an hour (server and public IP), up to about
+9 cents while the live camera or training keeps both CPUs busy (T4g CPU credits). The server
+switches itself off after 30 minutes without a signed-in request (bots probing the address do
+not count). To train there, use **boost mode** (below).
+
+The address is a free [DuckDNS](https://www.duckdns.org) name, for example
+`maferme.duckdns.org`. A stopped EC2 server gets a new public IP at every start, so the server
+points the name to it as it boots (`deploy\duckdns.sh`), and Caddy gets a Let's Encrypt
+certificate for the name. Without DuckDNS, `setup` reserves a fixed IP instead (an Elastic IP,
+about $3.60 a month more, billed even while the server is off) and uses its
+[sslip.io](https://sslip.io) name, for example `15-237-1-2.sslip.io`.
 
 1. Install the [AWS CLI](https://aws.amazon.com/cli/) and sign in with `aws login`.
-2. Create the server and send the herd. The first run creates `deploy\.env` (never
-   committed) with a generated password, then a fixed IP whose
-   [sslip.io](https://sslip.io) name (for example `15-237-1-2.sslip.io`) gets a Let's
-   Encrypt certificate:
+2. Sign in on [duckdns.org](https://www.duckdns.org) (with a GitHub or Google account, for
+   example) and add a subdomain, for example `maferme`. The account's token is shown at the top
+   of the page.
+3. Run `setup`. The first run creates `deploy\.env` (never committed) with a generated
+   password. Since no DuckDNS name is set yet, it then offers to reserve a fixed IP: answer no,
+   fill in `DUCKDNS_DOMAIN=maferme` (the subdomain only) and `DUCKDNS_TOKEN=…` in `deploy\.env`,
+   and run `setup` again. Then send the herd:
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\deploy\aws.ps1 setup
    powershell -ExecutionPolicy Bypass -File .\deploy\aws.ps1 push-data
    ```
 
-3. Open the printed `https://…sslip.io` address in Safari, sign in with the password from
+4. Open the printed `https://….duckdns.org` address in Safari, sign in with the password from
    `deploy\.env`, then **Share → Sur l'écran d'accueil**.
 
-Day to day, just open the app. When the server is off, the app's address shows **Démarrer le
-serveur** instead of an error (a service worker keeps that page on the phone, so open the app
-once while the server is on); it asks for the password the first time, and about a minute later
-the app opens by itself. The button calls the **wake page** (its address is `WAKE_URL` in
+A server set up earlier with a fixed IP moves to DuckDNS with `dns`, once the two settings are
+filled in. `dns` checks them, switches the address, updates the server and the wake page,
+restarts the server without the fixed IP, then releases it. The password stays the same, but the
+address changes: on the iPhone, delete the home-screen app, then add it again from the new
+address.
+
+Day to day, just open the app. When the server is off, the phone opens its own copy of the app
+(a service worker keeps it, so open the app once while the server is on) with an orange banner:
+**Direct** still recognizes the cows on the phone (see Live camera above), and **Démarrer le
+serveur** opens the start page, which asks for the password the first time; about a minute later
+the app opens by itself. That page calls the **wake page** (its address is `WAKE_URL` in
 `deploy\.env`), which can also be opened directly: when the server is off it asks for the same
-password and shows the same button; when the server is already on it goes straight to the app. It
-is an AWS Lambda function allowed only to start this server and read its state, and stays within
-the Lambda free tier. Nothing else ever starts the server. From the computer, `start`
-does the same and `stop` switches it off right away. The other commands are
-`status`, `deploy` (send code changes), `wake` (update the wake page, for example after
-changing the password; run `deploy` after it if its address changed), `pull-data` (bring the server's herd back to
-`data\library`, the old one is kept as a backup), `logs`, `ssh` and `remove`. The server keeps
-its own library: after adding cows from the phone, `pull-data` before training on the
-computer, then `push-data`.
+password and shows the same buttons; when the server is already on it goes straight to the app.
+It is an AWS Lambda function that may only start, stop and resize this server and read its
+state, and it stays within the Lambda free tier. Nothing else ever starts the server. From the
+computer, `start` does the same and `stop` switches it off right away. The other commands are
+`status` (state, instance type and address), `deploy` (send code changes, below), `boost`
+(below), `dns` (above), `wake` (update the wake page, for example after changing the password or
+the instance types; run `deploy` after it if its address changed), `pull-data` (bring the
+server's herd back to `data\library`, the old one is kept as a backup), `logs`, `ssh` and
+`remove`. The server keeps its own library: after adding cows from the phone, `pull-data` before
+training on the computer, then `push-data`.
+
+##### Boost mode, for training
+
+Training on the small server is slow (2 CPUs). **Démarrer en mode puissant**, on the start page
+and the wake page, starts the same server as a `c7g.2xlarge` instead: 8 vCPU and 16 GB, with the
+same disk and herd. It costs about 35 cents an hour instead of 2.5, so it switches itself off
+after 15 minutes without use instead of 30. Every normal start (**Démarrer le serveur**, `start`)
+brings back the small server. From the computer, `boost` does the same. On a running small
+server, `boost` restarts it after asking, since that interrupts any analysis or training in
+progress. The two types are `INSTANCE_TYPE` and `BOOST_INSTANCE_TYPE` in `deploy\.env`. Both must
+be arm64 (Graviton) types, for example `c7g.4xlarge` for 16 vCPU. Run `wake` after changing them.
+The prices shown on the pages are for the default types.
+
+##### Code updates
+
+`deploy` sends the code and `deploy\.env`, then restarts the app. On every push to `main` that
+changes the app, GitHub Actions ([.github/workflows/image.yml](.github/workflows/image.yml))
+builds its image on a free arm64 runner and publishes it as
+`ghcr.io/maxime-henry/vache_id:sha-<commit>`. When the app files on the computer are committed
+and pushed, and that image is ready, the server just downloads it. Otherwise (uncommitted
+changes, commit not pushed, or build still running) `deploy` says why, and the server builds the
+image itself as before, which takes several minutes on the small server. Commits that change
+only other files, such as `deploy\`, reuse the image of the last app change.
+
+GitHub creates the image's package as private, and the server cannot download it until it is
+public. Once, after the first build, open the
+[package settings](https://github.com/users/maxime-henry/packages/container/vache_id/settings)
+and choose **Danger Zone → Change visibility → Public**. Until then, `deploy` builds on the
+server and repeats this hint.
 
 The app asks for a password whenever `VACHE_ID_PASSWORD` is set; without it (the default)
 it opens directly as before.
@@ -156,7 +211,19 @@ it opens directly as before.
    [DINOv3 ViT-S/16](https://huggingface.co/timm/vit_small_patch16_dinov3.lvd1689m)
    (about 86 MB), which uses weights pretrained on web images rather than satellite imagery.
    The cow detector (Faster R-CNN MobileNetV3, about 74 MB) also downloads on first use.
-2. **Troupeau → Importer un dossier.** Choose a folder with one subfolder per cow. Folder names
+2. **Troupeau → Recenser le troupeau.** Film the herd with the phone (walk along the cows, each
+   seen whole, from the side and fairly close), then pick the clips (or photos). Every cow seen
+   is followed from frame to frame and saved with its best views, cropped to the cow: a cow the
+   model clearly recognizes gets the new views as extra photos, an unknown cow with at least two
+   good views becomes a cow **without number** (« Sans numéro #12 »), and uncertain or badly
+   seen cows are skipped. A cow seen in several clips is saved once. Clips are read over their
+   whole length, 60 frames at most. Then, under **À identifier**, type each cow's ear tag
+   number, like naming faces in iPhone Photos: a number that already exists merges the two
+   records. On a cow's page, **Fusionner avec…** merges duplicates and **Déplacer…** on a photo
+   moves it to the right cow (or to a new cow without number). Name or merge unnamed cows
+   before training: a cow recorded twice teaches the model to tell it apart from itself.
+
+   You can also **Importer un dossier** with one subfolder per cow. Folder names
    become cow names:
 
    ```text
@@ -165,16 +232,25 @@ it opens directly as before.
      cow_047/  ...
    ```
 
-   Clips add about one frame per second (up to 30 per clip). Exact duplicate images are
+   Clips add about one frame per second (up to 30 per clip), with a progress line while each
+   clip is read. Exact duplicate images are
    skipped. Photos are re-encoded without metadata and stored in `data\library`. Each
    photo keeps the box of its largest cow, so add captures where the cow is alone or
    clearly the biggest.
-3. **Modèles → Évaluer sur le troupeau**, then choose a threshold from the histogram.
-4. **Test.** Drop a photo or clip that is not in the herd. If the result is right or
-   the cow is new, confirm it with **Ajouter au troupeau**. Check the ear tag first; the herd is
-   the ground truth.
+
+   **Qualité du troupeau → Vérifier** then lists what may hold back each cow's recognition:
+   fewer than 3 photos, views all from one clip, photos that look more like another cow
+   than like her own other photos (often a photo filed under the wrong cow), and photos
+   where no cow was found (the whole picture, background included, then stands for the cow).
+3. **Modèles → Évaluer sur le troupeau**, then choose a threshold from the histogram. The census
+   uses this threshold too (0.60 until calibrated), so calibrate it early.
+4. **Test.** Drop a photo or clip that is not in the herd. Each unknown cow with enough good
+   views joins the herd automatically as a cow without number; give it its number right
+   there, or undo. To add a recognized cow's views to the herd, confirm it with
+   **Ajouter au troupeau**. Check the ear tag first; the herd is the ground truth.
 5. **Entraînement** once you have several photos per cow. Start with **Derniers blocs**, a learning
-   rate of 1e-4 and 6–10 epochs. The run keeps the epoch with the best held-out mAP,
+   rate of 1e-4 and 6–10 epochs. The run keeps the epoch with the best held-out results,
+   stops early once 3 epochs in a row bring no progress (**Patience**, under **Avancé**),
    saves it as a new model and sets its threshold from the held-out photos.
 
 ## How a decision is made
@@ -205,7 +281,12 @@ For the highest accuracy, enroll herd photos taken from the same viewpoint as th
 you test with (a top-down pen photo and a head-on view at the feeding barrier share
 little), retrain on them, then recalibrate the threshold with **Évaluer sur le troupeau**.
 
-Detection takes about 0.5 s per frame on a CPU, so dropped clips are analyzed after the fact
+The server runs the detector and the models with [ONNX Runtime](https://onnxruntime.ai), from
+the same ONNX exports as the phone: about 0.2 s per frame for detection on two CPU cores, three
+times faster than PyTorch, and about 1.5 times faster for embeddings. A model is exported in
+the background when it is added or trained (and at startup for the default model, a minute
+or so the first time); PyTorch serves it until then, with the same embeddings within 0.001.
+Dropped clips are analyzed after the fact
 (about one frame per second, 20 at most). The **Direct** tab analyzes the camera as fast as the
 computer allows instead, frame after frame, with the same detection, tracking and decision.
 
@@ -213,8 +294,9 @@ computer allows instead, frame after frame, with the same detection, tracking an
 
 Everything lives in the library folder (`data\library` by default, or `--data`):
 
-- `library.sqlite3`: cows, photos (with the cow's `box` in pixels, found once by the
-  detector), models (with their threshold and metrics) and the
+- `library.sqlite3`: cows (an unnamed cow has a NULL name until it gets its number), photos
+  (with the cow's `box` in pixels, found once by the
+  detector; photos saved by a census or a test are already cropped to their cow), models (with their threshold and metrics) and the
   `embeddings` table. Each herd photo's embedding is computed once per model and cached
   there as a 512 × float32 BLOB (2,048 bytes), keyed by `model_id` and `photo_id`.
   Embeddings are removed with their photo or model.
@@ -222,11 +304,12 @@ Everything lives in the library folder (`data\library` by default, or `--data`):
 - `models\<id>.pth`: model weights.
 
 The embedding of a capture dropped on the Test page is computed in memory and never
-saved; the capture itself is kept only if you add it to the herd. Live camera frames are
+saved. The best views of each cow it shows (6 at most) stay in memory for half an hour, so an
+unknown cow can join the herd, automatically, or a known one when you confirm it. Live camera frames are
 never saved either. `tls\cert.pem` and `tls\key.pem` hold the self-signed certificate used by `--https`.
-`ondevice\` holds what the phone downloads for on-device analysis (ONNX exports of the detector
-and of each model, and onnxruntime-web): rebuilt on demand, so it can be deleted and is not
-copied by `deploy\aws.ps1 push-data`.
+`ondevice\` holds the ONNX exports of the detector and of each model (run by the server, and
+downloaded by phones for on-device analysis) and onnxruntime-web: rebuilt on demand, so it can
+be deleted and is not copied by `deploy\aws.ps1 push-data`.
 
 Fine-tuning uses batches of several cows with several photos each and a batch-hard
 triplet loss: each photo's least similar same-cow photo must be closer than its most
@@ -235,14 +318,32 @@ coat pattern belongs to no real cow.
 
 ## Reading the numbers honestly
 
-- **Rank-1** is the share of photos whose own cow scores highest. **mAP** also rewards
+- **Rank-1** is the share of photos whose own cow scores highest, shown with its 95% confidence
+  interval: with a few dozen photos, the true value can be ten points away. **mAP** also rewards
   ranking all of a cow's photos above other cows.
-- **Évaluer sur le troupeau** matches each herd photo against all the others. Photos from the
-  same session look alike, so this is optimistic, and even more so for a model trained
-  on those photos.
-- The held-out numbers in **Entraînement** use photos the model never trained on, but they still
-  come from the same sessions. For a real estimate, test with photos from a different
-  day and include cows that are not in the herd.
+- **Évaluer sur le troupeau** matches each herd photo against the others, but never against
+  frames of its own clip (they are near copies), and never uses a fine-tuned model's training
+  photos as queries. Photos taken seconds apart but uploaded as separate photos still look
+  alike, so the result stays optimistic for them.
+- The suggested threshold lets through at most 5% of unknown cows *with 90% confidence*: on
+  fewer than 45 photos it sits above every unknown-cow score.
+- The held-out numbers in **Entraînement** use photos (whole clips) the model never trained on,
+  but they still come from the same days. For a real estimate, run the benchmark below on
+  photos from another day, including cows that are not in the herd.
+
+### Benchmark on photos from another day
+
+```powershell
+uv run python -m vache_id.benchmark --queries data\samples\queries --threads 2
+```
+
+The query folder has one subfolder per cow: a subfolder named like a herd cow holds photos or
+clips of that cow, any other subfolder a cow outside the herd. For each model it prints Rank-1,
+how many herd cows are named right or wrong, how many strangers are named (with 95% confidence
+intervals), and the lowest threshold that names at most 5% of the strangers; `--save-threshold`
+saves that threshold to each model, `--json report.json` keeps every query's result. On the
+sample queries (16 images of herd cows, 22 of two strangers), every herd-calibrated threshold
+named 3 to 5 stranger images; calibrating on the strangers themselves brought it to 1.
 
 ## Sample data
 

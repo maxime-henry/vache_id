@@ -1,7 +1,7 @@
 from collections.abc import Iterator
 from hashlib import sha256
 from io import BytesIO
-from math import isfinite
+from math import ceil, isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -23,8 +23,11 @@ def fingerprint(image: Image.Image) -> str:
     return sha256(f"{image.width}x{image.height}:".encode() + image.tobytes()).hexdigest()
 
 
-def read_media(contents: bytes, suffix: str, max_frames: int) -> Iterator[tuple[float, Image.Image]]:
-    """Yield (seconds, image) pairs: the photo itself, or about one frame per second of a clip."""
+def read_media(contents: bytes, suffix: str, max_frames: int, spread: bool = False) -> Iterator[tuple[float, Image.Image]]:
+    """Yield (seconds, image) pairs: the photo itself, or about one frame per second of a clip.
+
+    With `spread`, a clip longer than `max_frames` seconds is sampled more sparsely so its end is read too.
+    """
     suffix = suffix.lower()
     if suffix in PHOTO_TYPES:
         with Image.open(BytesIO(contents)) as source:
@@ -41,6 +44,8 @@ def read_media(contents: bytes, suffix: str, max_frames: int) -> Iterator[tuple[
             if not capture.isOpened() or not isfinite(fps) or not 0 < fps <= 240:
                 raise ValueError("Impossible d'ouvrir cette vidéo. Essayez un fichier MP4.")
             stride = max(1, round(fps))
+            if spread and (count := capture.get(cv2.CAP_PROP_FRAME_COUNT)) > 0:
+                stride = max(stride, ceil(count / max_frames))
             index = sampled = 0
             while sampled < max_frames and capture.grab():
                 if index % stride == 0:

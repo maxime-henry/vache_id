@@ -25,14 +25,34 @@ export async function api(path, { method = "GET", body, form } = {}) {
     body: body ? JSON.stringify(body) : form,
   });
   if (!response.ok) throw Object.assign(new Error(await failure(response)), { status: response.status });
+  // sw.js answers with the latest kept copy, so flagged, when the server is off or out of reach.
+  const offline = response.headers.has("X-Vache-Id-Offline");
+  if (offline !== store.offline) {
+    store.offline = offline;
+    store.emit();
+  }
   return response.status === 204 ? null : response.json();
 }
 
 // "known" when the best cow clears both the threshold and the margin over the runner-up.
+// Mirrored by vache_id/census.py decide(), which settles the cows of a herd census: keep them in sync.
 export function decide(matches, threshold, margin) {
   const [best, second] = matches;
   if (!best || best.score < threshold) return "unknown";
   return second && best.score - second.score < margin ? "unsure" : "known";
+}
+
+// Give a cow its name (its ear tag number). When another cow already has that name, both are the same cow
+// recorded twice: once confirmed they become one. Resolves to the named cow, or null if the user backs out.
+export async function nameCow(cow, name) {
+  try {
+    return await api(`/cows/${cow.id}`, { method: "PATCH", body: { name } });
+  } catch (error) {
+    if (error.status !== 409) throw error;
+    const taken = name.trim();
+    if (!confirm(`« ${taken} » existe déjà dans le troupeau. Est-ce la même vache ?\n\nOK réunit les photos de ${cow.name} avec celles de « ${taken} ».`)) return null;
+    return api(`/cows/${cow.id}`, { method: "PATCH", body: { name, merge: true } });
+  }
 }
 
 export async function* ndjson(path, form) {
@@ -84,6 +104,8 @@ export const store = {
   cows: [],
   models: [],
   job: null,
+  // The server is off or out of reach: the app runs on kept copies (see sw.js).
+  offline: false,
   listeners: new Set(),
   subscribe(listener) {
     this.listeners.add(listener);

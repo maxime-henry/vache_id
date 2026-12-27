@@ -1,27 +1,41 @@
 import base64
 import json
+import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 import onnxruntime
+import torch
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from vache_id import benchmark, census, evaluation
 from vache_id.detection import Detection, is_cut, weakness
-from vache_id.evaluation import retrieval_report
+from vache_id.engine import Engine
+from vache_id.evaluation import group_of, herd_report, retrieval_report, suggest_threshold
+from vache_id.library import SCHEMA, Library
 from vache_id.server import create_app
 from vache_id.tracking import Tracker
+from vache_id.training import split_photos
 
 
 def photo(seed: int, size: int = 96) -> bytes:
     pixels = np.random.default_rng(seed).integers(0, 255, (size, size, 3), dtype=np.uint8)
     with BytesIO() as buffer:
         Image.fromarray(pixels).save(buffer, format="PNG")
+        return buffer.getvalue()
+
+
+def png(pixels: np.ndarray) -> bytes:
+    with BytesIO() as buffer:
+        Image.fromarray(pixels.astype(np.uint8)).save(buffer, format="PNG")
         return buffer.getvalue()
 
 
@@ -80,6 +94,13 @@ class ApiTests(unittest.TestCase):
         self.assertEqual((response["added"], response["duplicates"]), (3, 1))
         self.assertEqual([item["file"] for item in response["files"] if item["error"]], ["broken.jpg"])
 
+        # Streamed, a clip reports each image read, then the same result.
+        stream = events(self.client.post(f"/api/cows/{cow['id']}/media?stream=true", files=[
+            ("files", ("trot.avi", clip(self.root / "trot.avi", 2), "video/x-msvideo"))]))
+        self.assertEqual([(event["type"], event.get("frames")) for event in stream],
+                         [("reading", 1), ("reading", 2), ("done", None)])
+        self.assertEqual((stream[-1]["added"], stream[-1]["duplicates"]), (0, 2))
+
         photos = self.client.get(f"/api/cows/{cow['id']}/photos").json()
         self.assertEqual([item["source"] for item in photos],
                          ["Daisy-1.png", "walk.avi · 0s", "walk.avi · 1s", "walk.avi · 2s"])
@@ -119,11 +140,106 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(updated["threshold"], report["threshold"])
         self.assertEqual(updated["metrics"]["evaluation"]["queries"], 4)
 
+        health = events(self.client.post("/api/herd/health", data={"model_id": model["id"]}))[-1]
+        self.assertEqual((health["type"], [(item["photos"], item["not_found"]) for item in health["cows"]]),
+                         ("health", [(2, 0), (2, 0)]))
+
     def test_recognition_rejects_unsupported_files(self):
         model = self.model()
         response = self.client.post("/api/recognize", data={"model_id": model["id"]},
                                     files={"file": ("notes.txt", b"hello", "text/plain")})
         self.assertEqual(response.status_code, 415)
+
+    def test_unnamed_cows_get_their_number_later_and_merge_with_the_cow_that_has_it(self):
+        daisy = self.cow("Daisy", [1])
+        stranger = self.client.post("/api/cows", json={}).json()
+        self.assertEqual((stranger["name"], stranger["unnamed"]), (f"Sans numéro #{stranger['id']}", True))
+        self.assertEqual([(cow["name"], cow["unnamed"]) for cow in self.client.get("/api/cows").json()],
+                         [("Daisy", False), (stranger["name"], True)])
+        files = [("files", ("s.png", photo(2), "image/png"))]
+        self.client.post(f"/api/cows/{stranger['id']}/media", files=files)
+
+        self.assertEqual(self.client.patch(f"/api/cows/{stranger['id']}", json={"name": "daisy"}).status_code, 409)
+        merged = self.client.patch(f"/api/cows/{stranger['id']}", json={"name": "daisy", "merge": True}).json()
+        self.assertEqual((merged["id"], merged["name"], merged["photos"]), (daisy["id"], "Daisy", 2))
+        self.assertEqual(self.client.get(f"/api/cows/{stranger['id']}").status_code, 404)
+
+        # Merging a named cow into an unnamed one keeps the name.
+        other = self.client.post("/api/cows", json={}).json()
+        merged = self.client.post(f"/api/cows/{daisy['id']}/merge", json={"into": other["id"]}).json()
+        self.assertEqual((merged["id"], merged["name"], merged["unnamed"], merged["photos"]),
+                         (other["id"], "Daisy", False, 2))
+        self.assertEqual(self.client.post(f"/api/cows/{other['id']}/merge", json={"into": other["id"]}).status_code, 400)
+
+    def test_herds_saved_before_unnamed_cows_keep_their_cows_and_photos(self):
+        root = self.root / "old"
+        root.mkdir()
+        with closing(sqlite3.connect(root / "library.sqlite3")) as db, db:
+            db.executescript(SCHEMA.replace("name TEXT UNIQUE", "name TEXT NOT NULL UNIQUE", 1))
+            db.execute("INSERT INTO cows (name, created_at) VALUES ('Daisy', 'then')")
+            db.execute("INSERT INTO photos (cow_id, fingerprint, width, height, source, created_at)"
+                       " VALUES (1, 'f', 1, 1, 'a.jpg', 'then')")
+        library = Library(root)
+        self.assertEqual([(cow["name"], cow["photos"]) for cow in library.cows()], [("Daisy", 1)])
+        library.create_cow(None)
+        library.delete_cow(1)
+        self.assertEqual(library.photos(), [])
+
+    def test_census_saves_every_cow_seen_new_ones_unnamed_and_only_once(self):
+        daisy = self.cow("Daisy", [1])
+        model = self.model()
+        # The untrained test network finds every image alike (0.99 and more): only near-exact views may match.
+        self.client.patch(f"/api/models/{model['id']}", json={"threshold": 0.999})
+        self.enterContext(patch.object(census, "MARGIN", 0.001))
+        self.client = TestClient(create_app(self.root / "library", pretrained=False, detector=TileDetector()))
+        y, x = np.mgrid[0:96, 0:96]
+        tiles = {"daisy": np.array(Image.open(BytesIO(photo(1)))),
+                 "stranger": np.stack([x * 2, y * 2, 255 - x * 2], axis=-1).astype(np.uint8)}
+
+        def png(*names: str) -> bytes:
+            with BytesIO() as buffer:
+                Image.fromarray(np.hstack([tiles[name] for name in names])).save(buffer, format="PNG")
+                return buffer.getvalue()
+
+        def run() -> list[dict]:
+            stream = events(self.client.post("/api/census", data={"model_id": model["id"]}, files=[
+                ("files", ("pair.png", png("daisy", "stranger"), "image/png")),
+                ("files", ("alone.png", png("stranger"), "image/png"))]))
+            self.assertEqual(stream[-1]["type"], "done")
+            return [event for event in stream if event["type"] == "cow"]
+
+        first = run()
+        new_id = first[1]["cow_id"]
+        self.assertEqual([(cow["file"], cow["action"], cow["cow_id"], cow["added"]) for cow in first],
+                         [("pair.png", "known", daisy["id"], 1), ("pair.png", "created", new_id, 1),
+                          ("alone.png", "known", new_id, 0)])
+        cows = self.client.get("/api/cows").json()
+        self.assertEqual([(cow["name"], cow["unnamed"], cow["photos"]) for cow in cows],
+                         [("Daisy", False, 2), (f"Sans numéro #{new_id}", True, 1)])
+        [crop] = self.client.get(f"/api/cows/{new_id}/photos").json()
+        self.assertEqual((crop["source"], crop["box"], crop["width"]), ("pair.png", [0, 0, 96, 96], 96))
+
+        self.assertEqual([(cow["action"], cow["added"]) for cow in run()], [("known", 0)] * 3)
+        self.assertEqual(len(self.client.get("/api/cows").json()), 2)
+        response = self.client.post("/api/census", data={"model_id": model["id"]},
+                                    files=[("files", ("notes.txt", b"hi", "text/plain"))])
+        self.assertEqual(response.status_code, 415)
+
+    def test_a_tested_cow_can_join_the_herd_as_a_new_unnamed_cow(self):
+        daisy = self.cow("Daisy", [1])
+        model = self.model()
+        stream = events(self.client.post("/api/recognize", data={"model_id": model["id"]},
+                                         files={"file": ("query.png", photo(7), "image/png")}))
+        capture, done = stream[0]["capture"], stream[-1]
+        self.assertEqual((stream[3]["cows"][0]["views"], done["new_cow_views"]), (1, 1))
+        url = f"/api/captures/{capture}/save"
+
+        saved = self.client.post(url, json={"track": 1}).json()
+        self.assertEqual((saved["cow"]["unnamed"], saved["cow"]["photos"], saved["added"]), (True, 1, 1))
+        self.assertEqual(self.client.post(url, json={"track": 1}).status_code, 409)
+        self.assertEqual(self.client.post(url, json={"track": 1, "cow_id": daisy["id"]}).json()["added"], 0)
+        self.assertEqual(self.client.post(url, json={"track": 2}).status_code, 400)
+        self.assertEqual(self.client.post("/api/captures/gone/save", json={"track": 1}).status_code, 404)
 
     def test_each_detected_cow_is_framed_tracked_and_recognized_on_its_own(self):
         self.cow("Daisy", [1])
@@ -153,7 +269,7 @@ class ApiTests(unittest.TestCase):
         frames = [event for event in stream if event["type"] == "frame"]
         self.assertEqual([[(cow["track"], cow["frames"]) for cow in frame["cows"]] for frame in frames],
                          [[(1, 1), (2, 1)], [(1, 2), (2, 2)], [(1, 3), (2, 3)]])
-        self.assertEqual(stream[-1], {"type": "done", "frames": 3, "tracks": 2})
+        self.assertEqual(stream[-1], {"type": "done", "frames": 3, "tracks": 2, "new_cow_views": 2})
 
     def test_live_camera_follows_each_cow_frame_after_frame_until_the_session_closes(self):
         self.cow("Daisy", [1])
@@ -186,9 +302,12 @@ class ApiTests(unittest.TestCase):
         self.cow("Daisy", [1])
         self.cow("Bella", [3])
         model = self.model()
+        query = {"file": ("query.png", photo(5), "image/png")}
+        before = events(self.client.post("/api/recognize", data={"model_id": model["id"]}, files=query))
 
         stream = events(self.client.post("/api/live/gallery", data={"model_id": model["id"]}))
-        self.assertEqual([event["type"] for event in stream], ["model", "indexing", "preparing", "gallery"])
+        # The herd was indexed by the recognition above.
+        self.assertEqual([event["type"] for event in stream], ["model", "preparing", "gallery"])
         gallery = stream[-1]
         # Without the real detector the phone, like the server, takes the whole frame as one cow.
         self.assertIsNone(gallery["detector"])
@@ -206,8 +325,40 @@ class ApiTests(unittest.TestCase):
         rows = [gallery["cow_ids"].index(cow_id) for cow_id in sorted(gallery["cow_ids"])]
         np.testing.assert_allclose((embeddings * vectors[rows]).sum(axis=1), [1, 1], atol=2e-3)
 
+        # Once exported, the server itself embeds with ONNX Runtime instead of PyTorch, to the same result.
+        with patch("vache_id.engine.embed", side_effect=AssertionError("PyTorch was used")):
+            after = events(self.client.post("/api/recognize", data={"model_id": model["id"]}, files=query))
+        [before, after] = [next(event for event in stream if event["type"] == "frame")["cows"][0]["embedding"]
+                           for stream in (before, after)]
+        np.testing.assert_allclose(after, before, atol=2e-3)
+
         self.assertEqual(self.client.delete(f"/api/models/{model['id']}").status_code, 204)
         self.assertEqual(list((self.root / "library" / "ondevice").glob(f"{model['id']}.*")), [])
+
+    def test_benchmark_names_known_cows_and_rejects_strangers_from_a_query_folder(self):
+        y, x = np.mgrid[0:96, 0:96]
+        gradient = np.stack([x * 2, y * 2, 255 - x * 2], axis=-1)
+        daisy = self.client.post("/api/cows", json={"name": "Daisy"}).json()
+        self.client.post(f"/api/cows/{daisy['id']}/media", files=[("files", ("d.png", png(gradient), "image/png"))])
+        self.cow("Bella", [3])
+        model = self.model()
+        folder = self.root / "queries"
+        (folder / "daisy").mkdir(parents=True)
+        (folder / "stranger").mkdir()
+        tweaked = gradient.copy()
+        tweaked[0, 0] = [255, 0, 0]
+        (folder / "daisy" / "other-day.png").write_bytes(png(tweaked))
+        # The herd photo itself is left out of its own query, as on the Test page.
+        (folder / "daisy" / "same.png").write_bytes(png(gradient))
+        (folder / "stranger" / "s.png").write_bytes(png(np.full((96, 96, 3), (120, 80, 40))))
+
+        library = Library(self.root / "library")
+        report = benchmark.run(library, Engine(library, torch.device("cpu")), folder, threshold=0.9999, margin=0.001)
+        [result] = report["models"]
+        self.assertEqual((report["queries"], result["model"]["id"]), (3, model["id"]))
+        self.assertEqual((result["known"], result["named_right"], result["named_wrong"]), (2, 1, 0))
+        self.assertEqual((result["unknown"], result["strangers_named"]), (1, 0))
+        self.assertEqual((result["rank1"], result["overlap"]), (0.5, 1))
 
     def test_dinov3_can_be_added_from_catalog_and_used_for_recognition(self):
         self.cow("Daisy", [1])
@@ -236,16 +387,18 @@ class ApiTests(unittest.TestCase):
         self.cow("Bella", [4, 5, 6])
         self.cow("Rosa", [7, 8, 9])
         base = self.model()
-        job = self.client.post("/api/training", json={
-            "base_model_id": base["id"], "name": "Herd tuned", "scope": "head", "epochs": 1,
-                "cows_per_batch": 2, "photos_per_cow": 2, "holdout": 0.34, "unknown_cows": 0.34,
-        }).json()
+        settings = {"base_model_id": base["id"], "name": "Herd tuned", "scope": "head", "epochs": 1,
+                    "cows_per_batch": 2, "photos_per_cow": 2, "holdout": 0.34, "unknown_cows": 0.34}
+        plan = self.client.post("/api/training/plan", json=settings).json()
+        job = self.client.post("/api/training", json=settings).json()
         deadline = time.monotonic() + 120
         while job["status"] in ("queued", "running") and time.monotonic() < deadline:
             time.sleep(0.2)
             job = self.client.get(f"/api/training/{job['id']}").json()
         self.assertEqual(job["status"], "completed", job["error"])
         self.assertEqual(job["split"], {"cows": 2, "train": 4, "validation": 2, "unknown_cows": 1, "unknown": 3})
+        # The form's preview of the run is the run's own split.
+        self.assertEqual(plan, {**job["split"], "steps": job["steps"]})
         self.assertEqual(len(job["losses"]), 1)
         self.assertEqual(job["baseline"]["unknown_queries"], 3)
         self.assertIn("open_set_accuracy", job["epochs"][0])
@@ -254,12 +407,34 @@ class ApiTests(unittest.TestCase):
         self.assertEqual((tuned["name"], tuned["parent_id"]), ("Herd tuned", base["id"]))
         self.assertEqual(tuned["metrics"]["best_epoch"], 1)
         self.assertEqual(tuned["threshold"], tuned["metrics"]["epochs"][0]["threshold"])
+        self.assertEqual(len(tuned["metrics"]["training_photo_ids"]), 4)
+        # Its evaluation leaves out, as queries, the 4 photos it was trained on.
+        report = events(self.client.post(f"/api/models/{tuned['id']}/evaluate"))[-1]
+        self.assertEqual((report["queries"], report["training_photos"]), (5, 4))
         stream = events(self.client.post("/api/recognize", data={"model_id": tuned["id"]},
                                          files={"file": ("query.png", photo(9), "image/png")}))
         self.assertEqual(stream[-1]["type"], "done")
 
         self.assertEqual(self.client.delete(f"/api/models/{base['id']}").status_code, 204)
         self.assertIsNone(self.client.get("/api/models").json()[0]["parent_id"])
+
+    def test_training_stops_early_once_held_out_photos_stop_improving(self):
+        for name, seeds in (("Daisy", [1, 2, 3]), ("Bella", [4, 5, 6]), ("Rosa", [7, 8, 9])):
+            self.cow(name, seeds)
+        base = self.model()
+        flat = {"queries": 2, "cows": 2, "rank1": 0.5, "mAP": 0.5, "threshold": 0.9}
+        with patch("vache_id.training.summary", return_value=flat):
+            job = self.client.post("/api/training", json={
+                "base_model_id": base["id"], "name": "Patient", "scope": "head", "epochs": 5, "patience": 1,
+                "cows_per_batch": 2, "photos_per_cow": 2, "holdout": 0.34, "unknown_cows": 0,
+            }).json()
+            deadline = time.monotonic() + 120
+            while job["status"] in ("queued", "running") and time.monotonic() < deadline:
+                time.sleep(0.2)
+                job = self.client.get(f"/api/training/{job['id']}").json()
+        self.assertEqual(job["status"], "completed", job["error"])
+        self.assertTrue(job["stopped_early"])
+        self.assertEqual(([entry["epoch"] for entry in job["epochs"]], job["step"]), ([1, 2], job["steps"]))
 
 
 class EvaluationTests(unittest.TestCase):
@@ -271,6 +446,76 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(report["genuine"], [0.9, 0.9, 0.98, 0.98])
         self.assertEqual(report["impostor"], [0.2, 0.6073, 0.436, 0.6073])
         self.assertGreater(report["threshold"], max(report["impostor"]))
+
+    def test_frames_of_one_clip_never_vouch_for_each_other(self):
+        # Daisy: two frames of one clip and a photo from another day; Bella: one photo.
+        vectors = np.array([[1, 0], [0.999, 0.045], [0.6, 0.8], [0, 1]], dtype=np.float32)
+        cows = np.array([1, 1, 1, 2])
+        photos = [{"id": 1, "source": "a.mov · 0s", "created_at": "2026-12-27T10:00:00+00:00"},
+                  {"id": 2, "source": "a.mov · 1s", "created_at": "2026-12-27T10:00:00+00:00"},
+                  {"id": 3, "source": "b.jpg", "created_at": "2026-12-20T10:00:00+00:00"},
+                  {"id": 4, "source": "c.jpg", "created_at": "2026-12-20T10:00:00+00:00"}]
+        groups = np.array([group_of(photo) for photo in photos])
+        report = herd_report(cows, vectors, groups)
+        # Frame 1 is scored against the photo of another day only, not against its twin frame (0.999).
+        self.assertEqual((report["queries"], report["genuine"][0], report["clip_photos"]), (3, 0.6, 2))
+
+        learned = herd_report(cows, vectors, groups, queries=np.array([True, False, False, True]))
+        self.assertEqual((learned["queries"], learned["training_photos"]), (1, 2))
+        with self.assertRaises(ValueError):
+            herd_report(cows, vectors, groups, queries=np.zeros(4, dtype=bool))
+
+    def test_cows_seen_only_in_the_query_clip_leave_no_impossible_score(self):
+        # Three cows filmed together in one clip, and one more photo of the first cow.
+        vectors = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [0.8, 0.6, 0]], dtype=np.float32)
+        report = herd_report(np.array([1, 2, 3, 1]), vectors, np.array(["a.mov@d", "a.mov@d", "a.mov@d", "#4"]))
+        self.assertEqual(report["impostor"], [-1.0, 0.6])
+        json.dumps(report, allow_nan=False)
+
+    def test_herd_health_flags_photos_closer_to_another_cow_and_single_clip_cows(self):
+        # Daisy: a clip of two frames, plus a photo that looks more like Bella; Bella: a photo; Rosa: one clip.
+        vectors = np.array([[1, 0, 0], [0.99, 0, 0.14], [0.6, 0.8, 0], [0, 1, 0], [0, 0, 1], [0, 0.1, 0.995]],
+                           dtype=np.float32)
+        cows = np.array([1, 1, 1, 2, 3, 3])
+        groups = np.array(["a.mov@d", "a.mov@d", "#3", "#4", "r.mov@d", "r.mov@d"])
+        health = {item["cow_id"]: item for item in evaluation.herd_health(cows, vectors, groups)}
+        self.assertEqual((health[1]["misses"], health[1]["confused_with"], health[1]["clips"]), (1, 2, 2))
+        self.assertEqual((health[3]["clips"], health[3]["misses"]), (1, 0))
+        self.assertEqual((health[2]["closest"], health[2]["misses"]), (1, 0))
+
+    def test_frames_of_one_clip_stay_on_the_same_side_of_the_training_split(self):
+        photos = [{"id": index, "cow_id": cow, "source": f"{cow}.mov · {index}s" if index % 2 else f"{index}.jpg",
+                   "created_at": "2026-12-27T10:00:00+00:00"} for cow in (1, 2, 3) for index in range(cow * 10, cow * 10 + 8)]
+        for seed in range(6):
+            train, validation, _ = split_photos(photos, 0.5, 0, seed)
+            for cow in (1, 2, 3):
+                clip = {photo["id"] for photo in photos if photo["source"].startswith(f"{cow}.mov")}
+                self.assertTrue(clip <= {photo["id"] for photo in train} or clip <= {photo["id"] for photo in validation})
+            self.assertTrue(validation)
+
+    def test_cows_filmed_twice_get_a_clip_held_out_and_learned_photos_stay_in_training(self):
+        # A census-like herd: four cows, each seen in two clips of six views.
+        photos = [{"id": cow * 100 + clip * 10 + view, "cow_id": cow, "source": f"{clip}.mov · {view}s",
+                   "created_at": "2026-12-27T10:00:00+00:00"} for cow in (1, 2, 3, 4) for clip in (1, 2) for view in range(6)]
+        train, validation, _ = split_photos(photos, 0.25, 0, 0)
+        self.assertEqual((sorted({photo["cow_id"] for photo in validation}), len(validation), len(train)), ([1, 2, 3, 4], 24, 24))
+
+        # Photos the starting model learned are never held out, nor used as unknown cows.
+        learned = frozenset(photo["id"] for photo in photos if photo["cow_id"] == 1)
+        train, validation, unknown = split_photos(photos, 0.25, 0.25, 0, learned)
+        self.assertTrue(learned <= {photo["id"] for photo in train})
+        self.assertEqual(len({photo["cow_id"] for photo in unknown}), 1)
+
+        # With a single clip per cow nothing can be held out: then no cow is kept out either.
+        single = [photo for photo in photos if photo["source"].startswith("1.mov")]
+        train, validation, unknown = split_photos(single, 0.25, 0.5, 0)
+        self.assertEqual(({photo["id"] for photo in train}, validation, unknown), ({photo["id"] for photo in single}, [], []))
+
+    def test_suggested_threshold_lets_no_unknown_cow_through_until_scores_are_numerous(self):
+        # Under 45 scores, letting even one through could hide a false accept rate above 5%.
+        self.assertGreater(suggest_threshold(np.linspace(0, 0.8, 40)), 0.8)
+        many = np.linspace(0, 0.99, 100)
+        self.assertAlmostEqual(suggest_threshold(many), many[-2] + 1e-4)
 
 
 class TrackingTests(unittest.TestCase):

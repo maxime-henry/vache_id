@@ -9,6 +9,8 @@ const CACHE = "vache-id-ondevice";
 // The detector sees what the server would: frames shrunk to this size.
 const MAX_SIDE = 720;
 const MODELS_PATH = "/api/ondevice/models/";
+// Not a server address: where the latest herd of each model is kept in the cache (see keepGallery).
+const GALLERY_PATH = "/ondevice/gallery/";
 
 let runtime = null;
 const sessions = new Map();
@@ -58,19 +60,34 @@ async function download(url, onProgress) {
   return new Uint8Array(await blob.arrayBuffer());
 }
 
-// Drop files of an older export format and models deleted from the server.
+// Drop files of an older export format and models deleted from the server, with their kept herds.
 async function prune(current) {
   const cache = await cacheStore();
   if (!cache) return;
   const latest = new Map(current.map((url) => new URL(url, location.href)).map((url) => [url.pathname, url.search]));
   const models = new Set(store.models.map((model) => `${MODELS_PATH}${model.id}`));
+  const galleries = new Set(store.models.map((model) => `${GALLERY_PATH}${model.id}`));
   for (const request of await cache.keys()) {
     const url = new URL(request.url);
     const stale = latest.has(url.pathname)
       ? latest.get(url.pathname) !== url.search
-      : url.pathname.startsWith(MODELS_PATH) && !models.has(url.pathname);
+      : (url.pathname.startsWith(MODELS_PATH) && !models.has(url.pathname))
+        || (url.pathname.startsWith(GALLERY_PATH) && !galleries.has(url.pathname));
     if (stale) await cache.delete(request);
   }
+}
+
+// The herd as last received for a model, so that the phone recognizes cows while the server is off.
+export async function keepGallery(modelId, gallery) {
+  const cache = await cacheStore();
+  const kept = JSON.stringify({ ...gallery, kept_at: new Date().toISOString() });
+  await cache?.put(`${GALLERY_PATH}${modelId}`, new Response(kept, { headers: { "Content-Type": "application/json" } }))
+    .catch(() => {});
+}
+
+export async function keptGallery(modelId) {
+  const response = await (await cacheStore())?.match(`${GALLERY_PATH}${modelId}`);
+  return response ? response.json() : null;
 }
 
 async function open(ort, url, provider, onProgress) {
@@ -331,7 +348,15 @@ class Recognizer {
       input[i + plane] = data[p + 1] / 255;
       input[i + 2 * plane] = data[p + 2] / 255;
     }
-    const output = await this.detector.run({ image: new this.ort.Tensor("float32", input, [3, height, width]) });
+    let output;
+    try {
+      output = await this.detector.run({ image: new this.ort.Tensor("float32", input, [3, height, width]) });
+    } catch (error) {
+      // On a frame where the detector finds no region at all (a wall, the sky), its box head cannot reshape the
+      // empty set of regions, where the server finds no cow: see NO_REGION in vache_id/detection.py.
+      if (String(error?.message).includes("Input shape:{0,")) return [];
+      throw error;
+    }
     const boxes = output.boxes.data, labels = output.labels.data, scores = output.scores.data;
     const animals = new Set(this.rules.animals);
     const found = [];

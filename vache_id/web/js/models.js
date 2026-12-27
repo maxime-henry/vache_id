@@ -10,7 +10,10 @@ const HELP = {
   openSet: "Part des décisions correctes au threshold calibré, en comptant les vaches connues bien nommées et les vaches inconnues bien rejetées. Le chiffre le plus proche de l'usage réel.",
   bestEpoch: "L'epoch dont les poids ont été conservés : celle qui a obtenu le meilleur résultat sur les photos held-out.",
   heldOut: "Held-out = mesuré sur des photos mises de côté, que le modèle n'a jamais vues à l'entraînement. Le petit chiffre coloré est l'écart en points par rapport au modèle de départ.",
+  ci: "95% CI (confidence interval) : avec si peu de photos, le vrai Rank-1 se situe probablement (à 95 %) dans cette fourchette. Plus il y a de photos, plus elle se resserre.",
 };
+
+const interval = (range) => (range ? `${percent(range[0])}–${percent(range[1])}` : null);
 
 export default function modelsView(root) {
   const list = h("div", { class: "model-list" });
@@ -54,8 +57,9 @@ export default function modelsView(root) {
         stat("Meilleure epoch", `${bestEpoch} sur ${epochs.length}`, null, HELP.bestEpoch)));
     }
     if (evaluation) {
+      const range = interval(evaluation.rank1_ci);
       lines.push(h("p", { class: "caption" },
-        `Dernière évaluation sur le troupeau : Rank-1 ${percent(evaluation.rank1)} · mAP ${percent(evaluation.mAP)} sur ${evaluation.queries} photos.`));
+        `Dernière évaluation sur le troupeau : Rank-1 ${percent(evaluation.rank1)}${range ? ` (95% CI ${range})` : ""} · mAP ${percent(evaluation.mAP)} sur ${evaluation.queries} photos.`));
     }
     return lines;
   }
@@ -186,8 +190,9 @@ export default function modelsView(root) {
       h("div", { class: "stat-row" },
         stat("Rank-1", percent(report.rank1), null, HELP.rank1), stat("Rank-5", percent(report.rank5), null, HELP.rank5),
         stat("mAP", percent(report.mAP), null, HELP.mAP),
-        stat("Photos vérifiées", report.queries, null, "Nombre de photos utilisées comme requêtes. Seules les vaches qui ont au moins deux photos peuvent être vérifiées.")),
-      h("p", { class: "caption" }, "Chaque photo du troupeau est comparée à toutes les autres. ",
+        stat("Photos vérifiées", report.queries, null, "Nombre de photos utilisées comme requêtes. Seules les vaches qui ont au moins deux photos peuvent être vérifiées."),
+        report.rank1_ci ? stat("95% CI du Rank-1", interval(report.rank1_ci), null, HELP.ci) : null),
+      h("p", { class: "caption" }, "Chaque photo du troupeau est comparée aux autres. ",
         h("b", { class: "blue-text" }, "Bleu"), " : son score pour sa propre vache. ",
         h("b", { class: "orange-text" }, "Orange"), " : son meilleur score pour une autre vache — ce qu'obtiendrait une vache absente du troupeau.",
         tip("Lecture de l'histogramme : l'axe horizontal est le score de similarité, la hauteur la part des photos à ce score.", h("br"), h("br"),
@@ -199,8 +204,14 @@ export default function modelsView(root) {
       readout,
       h("div", { class: "row" }, use,
         button(`Suggéré : ${report.threshold.toFixed(3)}`, () => { threshold = report.threshold; range.value = threshold; sync(); }, "plain small"),
-        tip("Le threshold suggéré est le plus bas qui laisse passer au plus 5 % des scores orange, c'est-à-dire au plus 5 % de fausses acceptations de vaches inconnues.")),
-      model.parent_id ? h("p", { class: "notice" }, "Ce modèle a été entraîné sur des photos de ce troupeau : ces chiffres sont optimistes. Les chiffres held-out ci-dessus sont l'estimation honnête.") : null,
+        tip("Le threshold suggéré est le plus bas qui, vu le nombre de scores orange, laisse passer au plus 5 % des vaches inconnues avec 90 % de certitude. ",
+          "Sur peu de photos, la part mesurée est très incertaine : il est donc plus strict que « 5 % des scores orange » (sous 45 scores orange, il les rejette tous).")),
+      report.clip_photos
+        ? h("p", { class: "caption" }, `${report.clip_photos} photos viennent de vidéos : elles ne sont jamais comparées aux autres images de la même vidéo, presque identiques, qui gonfleraient les scores.`)
+        : h("p", { class: "notice" }, "Si des photos d'une même vache ont été prises à quelques secondes d'intervalle, elles se ressemblent trop : ces chiffres sont alors optimistes. Pour une mesure honnête, testez des photos d'un autre jour (page Test) ou lancez le benchmark (voir le README)."),
+      report.training_photos
+        ? h("p", { class: "caption" }, `Les ${report.training_photos} photos qui ont servi à entraîner ce modèle ne sont pas utilisées comme requêtes : il les connaît par cœur.`)
+        : model.parent_id ? h("p", { class: "notice" }, "Ce modèle a été entraîné avant que Vache ID ne retienne ses photos d'entraînement : ces chiffres sont optimistes. Les chiffres held-out ci-dessus sont l'estimation honnête.") : null,
       report.queries < 30 ? h("p", { class: "notice" }, `Seulement ${report.queries} photos ont pu être vérifiées. Ajoutez plus de photos par vache pour des chiffres fiables.`) : null,
     );
     sync();
