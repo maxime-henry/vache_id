@@ -1,0 +1,27 @@
+# Production stack used by deploy/aws.ps1. Settings come from .env (a copy of deploy/.env).
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      VACHE_ID_PASSWORD: ${VACHE_ID_PASSWORD:?set VACHE_ID_PASSWORD in .env}
+      VACHE_ID_WAKE_URL: ${WAKE_URL:-}
+    volumes:
+      - ./data/library:/data
+      - weights:/root/.cache
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [app]
+    ports: ["80:80", "443:443"]
+    environment:
+      VACHE_ID_DOMAIN: ${VACHE_ID_DOMAIN:?set VACHE_ID_DOMAIN in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./logs:/var/log/caddy
+      - certificates:/data
+
+volumes:
+  weights:
+  certificates:

@@ -38,3 +38,26 @@ store.subscribe(renderStatus);
 window.addEventListener("hashchange", route);
 route();
 refresh("status").then(() => { if (store.status.training) watchJob(store.status.training); }).catch(() => {});
+
+// Shows the offline page (with its start button) instead of the browser's error when the server is off.
+navigator.serviceWorker?.register("/sw.js").catch(() => {});
+
+// The server switches itself off after 30 idle minutes. Back from a long break, a server that no longer
+// answers reloads the page, which the service worker turns into the offline page.
+let hiddenAt = 0;
+document.addEventListener("visibilitychange", async () => {
+  if (document.hidden) {
+    hiddenAt = Date.now();
+    return;
+  }
+  if (!hiddenAt || Date.now() - hiddenAt < 5 * 60_000) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    await fetch("/manifest.json", { cache: "no-store", signal: controller.signal });
+  } catch {
+    location.reload();
+  } finally {
+    clearTimeout(timer);
+  }
+});

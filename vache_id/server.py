@@ -1,5 +1,7 @@
 import argparse
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -11,6 +13,7 @@ from base64 import b64encode
 from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
+from html import escape
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
@@ -20,19 +23,23 @@ import numpy as np
 import uvicorn
 from fastapi import FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel, Field
+from starlette.requests import HTTPConnection
+from starlette.types import ASGIApp, Receive, Scope, Send
 
-from vache_id.detection import Detection, Detector, main_box, weakness
+from vache_id import detection as cow_detection
+from vache_id.detection import Detection, Detector, animal_labels, main_box, weakness
 from vache_id.engine import Engine, Gallery, default_device
 from vache_id.evaluation import retrieval_report, summary
 from vache_id.library import Library, LibraryError
 from vache_id.media import PHOTO_TYPES, VIDEO_TYPES, fingerprint, normalize, read_media
 from vache_id.networks import BACKBONES, DROPOUT, EMBED_DIM, IMAGE_SIZE, ReIDNet, save_checkpoint
+from vache_id.ondevice import FORMAT, RUNTIME_FILES, RUNTIME_VERSION, OnDevice
 from vache_id.tls import self_signed
-from vache_id.tracking import Track, Tracker
+from vache_id.tracking import SPLIT_MARGIN, TRACK_IOU, Track, Tracker
 from vache_id.training import ACTIVE, Job, TrainingSettings, run
 
 logger = logging.getLogger(__name__)
@@ -49,6 +56,17 @@ LIVE_MAX_GAP = 5
 LIVE_SESSIONS = 4
 LIVE_IDLE_SECONDS = 300
 LIVE_FRAME_BYTES = 8 * 1024 * 1024
+SESSION_COOKIE = "vache_id_session"
+SESSION_SECONDS = 365 * 24 * 3600
+# Reachable without signing in: the login page, what the home-screen install needs, and the offline page
+# (with its service worker) that offers to start a switched-off server.
+PUBLIC_PATHS = {"/login", "/styles.css", "/logo.svg", "/apple-touch-icon.png", "/icon-512.png", "/manifest.json",
+                "/offline", "/sw.js"}
+# Cross-origin isolation lets the on-device models run on several CPU threads (WebAssembly shared memory). The
+# app loads nothing from other sites, so it loses nothing.
+ISOLATED = {"Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp"}
+# Exports and runtime files never change under the same address: phones keep them.
+FOREVER = "private, max-age=31536000, immutable"
 
 
 class CowIn(BaseModel):
@@ -74,7 +92,25 @@ class WebFiles(StaticFiles):
     def file_response(self, *args, **kwargs) -> Response:
         response = super().file_response(*args, **kwargs)
         response.headers["Cache-Control"] = "no-cache"
+        response.headers.update(ISOLATED)
         return response
+
+
+class LoginGate:
+    """Lets through only requests carrying the session cookie; the API answers 401, pages go to /login."""
+
+    def __init__(self, app: ASGIApp, session: str) -> None:
+        self.app = app
+        self.session = session
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket") or scope["path"] in PUBLIC_PATHS or hmac.compare_digest(
+                HTTPConnection(scope).cookies.get(SESSION_COOKIE, "").encode(), self.session.encode()):
+            await self.app(scope, receive, send)
+        elif scope["path"].startswith("/api/"):
+            await JSONResponse({"detail": "Connexion requise."}, status_code=401)(scope, receive, send)
+        else:
+            await RedirectResponse("/login", status_code=303)(scope, receive, send)
 
 
 @dataclass(eq=False)
@@ -167,18 +203,48 @@ async def _read(upload: UploadFile, limit: int = MAX_UPLOAD_BYTES) -> bytes:
     return bytes(contents)
 
 
-def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | None = None) -> FastAPI:
-    """`detector` finds the cows in each image; without pretrained weights none is used and images stay whole."""
+def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | None = None,
+               password: str | None = None, wake_url: str | None = None) -> FastAPI:
+    """`detector` finds the cows in each image; without pretrained weights none is used and images stay whole.
+
+    With a `password`, every page and API call needs signing in first at /login.
+    `wake_url` is the wake page (deploy/wake) that the offline page calls to start a switched-off server.
+    """
     library = Library(data_dir)
     device = default_device()
     engine = Engine(library, device, detector or (Detector(device) if pretrained else None))
+    ondevice = OnDevice(library.root / "ondevice")
     jobs: dict[str, Job] = {}
     jobs_lock = threading.Lock()
     app = FastAPI(title="Vache ID")
 
+    if password:
+        session = hmac.new(password.encode(), b"vache-id session", hashlib.sha256).hexdigest()
+        app.add_middleware(LoginGate, session=session)
+
+        @app.get("/login")
+        def login_page() -> FileResponse:
+            return FileResponse(WEB / "login.html", headers={"Cache-Control": "no-cache"})
+
+        @app.post("/login")
+        async def login(request: Request, given: str = Form("", alias="password")) -> RedirectResponse:
+            if not hmac.compare_digest(given.encode(), password.encode()):
+                await asyncio.sleep(1)
+                return RedirectResponse("/login?echec=1", status_code=303)
+            response = RedirectResponse("/", status_code=303)
+            secure = request.headers.get("x-forwarded-proto", request.url.scheme) == "https"
+            response.set_cookie(SESSION_COOKIE, session, max_age=SESSION_SECONDS, httponly=True, samesite="lax",
+                                secure=secure)
+            return response
+
     @app.exception_handler(LibraryError)
     async def library_error(_: Request, error: LibraryError) -> JSONResponse:
         return JSONResponse({"detail": str(error)}, status_code=error.status)
+
+    @app.get("/offline")
+    def offline_page() -> HTMLResponse:
+        page = (WEB / "offline.html").read_text(encoding="utf-8")
+        return HTMLResponse(page.replace("{{wake}}", escape(wake_url or "")), headers={"Cache-Control": "no-cache"})
 
     def active_job() -> Job | None:
         return next((job for job in jobs.values() if job.status in ACTIVE), None)
@@ -329,6 +395,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
             raise HTTPException(409, "Ce modèle est utilisé par l'entraînement en cours.")
         library.delete_model(model_id)
         engine.forget(model_id)
+        ondevice.forget(model_id)
         if library.preference("default_model") is None and (remaining := library.models()):
             library.set_preference("default_model", remaining[-1]["id"])
         return Response(status_code=204)
@@ -496,6 +563,73 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
             live.pop(session_id, None)
         return Response(status_code=204)
 
+    @app.post("/api/live/gallery")
+    def live_gallery(model_id: str = Form(...)) -> StreamingResponse:
+        """Everything the phone needs to box, follow and recognize the cows by itself (web/js/ondevice.js)."""
+        model = library.model(model_id)
+
+        def stream() -> Iterator[str]:
+            try:
+                yield _line({"type": "model", "id": model["id"], "name": model["name"],
+                             "threshold": model["threshold"]})
+                gallery = yield from _index(engine, model_id)
+                yield _line({"type": "preparing"})
+                ondevice.model(model_id, library.checkpoint_path(model_id))
+                finder = None
+                # Without the real detector (tests) the phone, like the server, takes the whole frame as one cow.
+                if isinstance(engine.detector, Detector):
+                    ondevice.detector()
+                    finder = {"url": f"/api/ondevice/detector?v={FORMAT}", "animals": animal_labels(),
+                              **{name.lower(): getattr(cow_detection, name) for name in (
+                                  "MIN_SCORE", "OVERLAP_IOU", "CONTAINED", "MIN_AREA", "MARGIN", "MAX_COWS",
+                                  "GOOD_SCORE", "GOOD_AREA", "EDGE", "CUT_AREA")}}
+                yield _line({
+                    "type": "gallery",
+                    "runtime": f"/api/ondevice/runtime/{RUNTIME_VERSION}/{RUNTIME_FILES[0]}",
+                    "model": {"url": f"/api/ondevice/models/{model_id}?v={FORMAT}", "image_size": IMAGE_SIZE},
+                    "detector": finder,
+                    "tracking": {"similarity": model["threshold"] or DEFAULT_TRACK_SIMILARITY, "max_gap": LIVE_MAX_GAP,
+                                 "iou": TRACK_IOU, "split_margin": SPLIT_MARGIN},
+                    "top_matches": TOP_MATCHES,
+                    "names": {cow["id"]: cow["name"] for cow in library.cows()},
+                    "photo_ids": gallery.photo_ids.tolist(),
+                    "cow_ids": gallery.cow_ids.tolist(),
+                    # Little-endian float32, one row of `dim` values per herd photo.
+                    "dim": int(gallery.vectors.shape[1]),
+                    "vectors": b64encode(gallery.vectors.astype("<f4").tobytes()).decode("ascii"),
+                })
+            except (LibraryError, ValueError, OSError, RuntimeError) as error:
+                yield _line({"type": "error", "message": str(error)})
+
+        return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+
+    def prepared(prepare) -> Path:
+        try:
+            return prepare()
+        except RuntimeError as error:
+            raise HTTPException(503, str(error)) from error
+
+    @app.get("/api/ondevice/models/{model_id}")
+    def ondevice_model(model_id: str) -> FileResponse:
+        library.model(model_id)
+        path = prepared(lambda: ondevice.model(model_id, library.checkpoint_path(model_id)))
+        return FileResponse(path, media_type="application/octet-stream", headers={"Cache-Control": FOREVER})
+
+    @app.get("/api/ondevice/detector")
+    def ondevice_detector() -> FileResponse:
+        if not isinstance(engine.detector, Detector):
+            raise HTTPException(404, "Ce serveur n'a pas de détecteur de vaches.")
+        return FileResponse(prepared(ondevice.detector), media_type="application/octet-stream",
+                            headers={"Cache-Control": FOREVER})
+
+    @app.get("/api/ondevice/runtime/{version}/{name}")
+    def ondevice_runtime(version: str, name: str) -> FileResponse:
+        if version != RUNTIME_VERSION or name not in RUNTIME_FILES:
+            raise HTTPException(404, "Fichier inconnu.")
+        return FileResponse(prepared(lambda: ondevice.runtime(name)),
+                            media_type="application/wasm" if name.endswith(".wasm") else "text/javascript",
+                            headers={"Cache-Control": FOREVER, **ISOLATED})
+
     @app.get("/api/training")
     def list_jobs() -> list[dict]:
         return sorted((job.snapshot() for job in jobs.values()), key=lambda job: -job["created_at"])
@@ -585,4 +719,8 @@ def main() -> None:
     if args.https:
         print("The certificate is self-signed: accept the browser warning once (Safari: Show Details > "
               "visit this website).")
-    uvicorn.run(create_app(args.data), host=args.host, port=args.port, log_level="warning", **tls)
+    password = os.environ.get("VACHE_ID_PASSWORD") or None
+    if password:
+        print("Sign-in required (password from VACHE_ID_PASSWORD).")
+    app = create_app(args.data, password=password, wake_url=os.environ.get("VACHE_ID_WAKE_URL") or None)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", **tls)

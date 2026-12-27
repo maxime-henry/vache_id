@@ -1,14 +1,19 @@
 import {
   DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, button, cowColor, decide, empty, h, hero, ndjson, photoUrl,
   progress, put, refresh, score, segmented, store, tip, toast } from "./core.js";
+import { prepare, release } from "./ondevice.js";
 
 // Frames are shrunk before upload: plenty for the detector, light on Wi-Fi.
 const MAX_SIDE = 720;
 const QUALITY = 0.8;
 // The next frame leaves as soon as the previous answer arrives, but never faster than this.
 const MIN_INTERVAL = 150;
+// On the phone itself nothing travels: only leave the page a moment to breathe between frames.
+const DEVICE_INTERVAL = 40;
 const RETRIES = 3;
 const LISTED = 12;
+const COMPUTE_KEY = "vache-id-live-compute";
+const HERE = TOUCH ? "le téléphone" : "cet appareil";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -27,6 +32,8 @@ export default function liveView(root, modelParam) {
   const state = {
     modelId: null, facing: "environment", running: false, generation: 0, session: null, gallery: null,
     stream: null, wakeLock: null, tracks: new Map(), visible: new Set(), rate: null, elapsed: null, error: null,
+    // Where frames are analyzed: "device" (this phone, see ondevice.js) or "server". WebGPU makes the phone fast.
+    compute: localStorage.getItem(COMPUTE_KEY) ?? (navigator.gpu ? "device" : "server"), local: null,
   };
   const video = h("video", { playsInline: true, muted: true, autoplay: true });
   video.setAttribute("playsinline", "");
@@ -72,6 +79,17 @@ export default function liveView(root, modelParam) {
             DEFAULT_MARGIN.toFixed(2), " : une vache n'est nommée que si son score atteint le threshold et devance la deuxième d'au moins la marge. Changer de modèle remet le suivi à zéro."),
           h("span", { class: "muted" }, ` · threshold ${threshold().toFixed(2)}${current?.threshold != null ? "" : " (par défaut)"}`)),
         select),
+      h("div", { class: "field" },
+        h("span", { class: "field-label" }, "Calcul",
+          tip(`Sur ${HERE} : la détection, les embeddings, le suivi et la reconnaissance tournent ici même (WebGPU si disponible, sinon le CPU), sans rien envoyer pendant le direct. `,
+            "Le serveur ne fournit que le modèle et les embeddings du troupeau ; le modèle (environ 40 à 90 Mo) est téléchargé une seule fois puis gardé en cache. ",
+            "Sur le serveur : chaque image est envoyée à l'ordinateur, qui l'analyse. Si le calcul local échoue, le direct bascule tout seul sur le serveur.")),
+        segmented([{ value: "device", label: TOUCH ? "Téléphone" : "Cet appareil" }, { value: "server", label: "Serveur" }],
+          state.compute, (value) => {
+            state.compute = value;
+            localStorage.setItem(COMPUTE_KEY, value);
+            if (state.running) reset();
+          })),
       TOUCH ? h("div", { class: "field" }, h("span", { class: "field-label" }, "Caméra"),
         segmented([{ value: "environment", label: "Arrière" }, { value: "user", label: "Avant" }], state.facing, (value) => {
           state.facing = value;
@@ -105,8 +123,9 @@ export default function liveView(root, modelParam) {
   }
 
   function renderRate() {
+    const where = state.local ? `sur ${HERE} (${state.local.provider === "webgpu" ? "WebGPU" : "CPU"})` : "sur le serveur";
     rate.textContent = state.running && state.rate
-      ? `${state.rate.toFixed(1)} ${state.rate < 2 ? "image" : "images"}/s · analyse ${state.elapsed} ms`
+      ? `${state.rate.toFixed(1)} ${state.rate < 2 ? "image" : "images"}/s · analyse ${state.elapsed} ms ${where}`
       : "";
   }
 
@@ -222,6 +241,71 @@ export default function liveView(root, modelParam) {
     if (id) fetch(`/api/live/${id}`, { method: "DELETE", keepalive: true }).catch(() => {});
   }
 
+  // Fetch the herd's embeddings and load the models on the phone (downloaded the first time only).
+  async function openLocal(generation) {
+    const form = new FormData();
+    form.append("model_id", state.modelId);
+    let gallery = null;
+    for await (const event of ndjson("/live/gallery", form)) {
+      if (generation !== state.generation) return false;
+      if (event.type === "locating" || event.type === "indexing") {
+        const text = event.type === "locating" ? "Détection sur les photos du troupeau" : "Indexation du troupeau";
+        setBadge(progress(event.done / Math.max(event.total, 1), `${text} · ${event.done} sur ${event.total}`));
+      } else if (event.type === "preparing") {
+        setBadge(`Préparation du modèle pour ${HERE}…`);
+      } else if (event.type === "gallery") {
+        gallery = event;
+      }
+    }
+    if (!gallery) throw new Error("Le serveur n'a pas envoyé le troupeau.");
+    const local = await prepare(gallery, (label, fraction) => {
+      if (generation === state.generation) setBadge(fraction == null ? `${label}…` : progress(fraction, label));
+    });
+    if (generation !== state.generation) return false;
+    state.local = local;
+    state.gallery = { photos: local.photos };
+    renderBadge();
+    renderList();
+    return true;
+  }
+
+  // Analyze on the phone when asked, and fall back to the server when the phone cannot.
+  async function connect(generation) {
+    state.local = null;
+    if (state.compute === "device") {
+      try {
+        return await openLocal(generation);
+      } catch (error) {
+        if (generation !== state.generation) return false;
+        toast(`Analyse sur ${HERE} impossible (${error.message}) : les images partent au serveur.`, "error");
+        state.compute = "server";
+        renderToolbar();
+      }
+    }
+    return openSession(generation);
+  }
+
+  async function fallBack(generation, error) {
+    toast(`Analyse sur ${HERE} interrompue (${error.message}) : les images partent au serveur.`, "error");
+    state.local = null;
+    state.compute = "server";
+    renderToolbar();
+    clearTracks();
+    try {
+      return await openSession(generation);
+    } catch (reopen) {
+      if (generation === state.generation) fail(reopen.message);
+      return false;
+    }
+  }
+
+  async function analyze() {
+    if (state.local) return state.local.frame(video);
+    const form = new FormData();
+    form.append("file", await grab(), "frame.jpg");
+    return api(`/live/${state.session}/frame`, { method: "POST", form });
+  }
+
   async function loop(generation) {
     let failures = 0;
     let last = null;
@@ -231,10 +315,9 @@ export default function liveView(root, modelParam) {
         await sleep(100);
         continue;
       }
+      const local = state.local;
       try {
-        const form = new FormData();
-        form.append("file", await grab(), "frame.jpg");
-        const result = await api(`/live/${state.session}/frame`, { method: "POST", form });
+        const result = await analyze();
         if (generation !== state.generation) return;
         failures = 0;
         const now = performance.now();
@@ -244,6 +327,11 @@ export default function liveView(root, modelParam) {
         renderRate();
       } catch (error) {
         if (generation !== state.generation) return;
+        if (local) {
+          if (!await fallBack(generation, error)) return;
+          last = null;
+          continue;
+        }
         if (error.status === 404) {
           // The session expired or the server restarted: start following the cows again.
           try {
@@ -260,7 +348,7 @@ export default function liveView(root, modelParam) {
         await sleep(800 * failures);
         continue;
       }
-      await sleep(Math.max(0, MIN_INTERVAL - (performance.now() - began)));
+      await sleep(Math.max(0, (local ? DEVICE_INTERVAL : MIN_INTERVAL) - (performance.now() - began)));
     }
   }
 
@@ -288,7 +376,7 @@ export default function liveView(root, modelParam) {
       const wakeLock = await navigator.wakeLock?.request("screen").catch(() => null);
       if (generation !== state.generation) return wakeLock?.release().catch(() => {});
       state.wakeLock = wakeLock;
-      if (await openSession(generation)) loop(generation);
+      if (await connect(generation)) loop(generation);
     } catch (error) {
       if (generation === state.generation) fail(cameraError(error));
     }
@@ -303,6 +391,7 @@ export default function liveView(root, modelParam) {
     state.wakeLock?.release().catch(() => {});
     state.wakeLock = null;
     closeSession();
+    state.local = null;
     state.visible.clear();
     renderBoxes([]);
     setBadge();
@@ -322,7 +411,7 @@ export default function liveView(root, modelParam) {
     closeSession();
     clearTracks();
     try {
-      if (await openSession(generation)) loop(generation);
+      if (await connect(generation)) loop(generation);
     } catch (error) {
       if (generation === state.generation) fail(error.message);
     }
@@ -358,7 +447,7 @@ export default function liveView(root, modelParam) {
       h("section", { class: "card live-card" }, stage, footer),
       h("section", { class: "card" },
         h("div", { class: "card-head" }, h("h2", {}, "Vaches en vue",
-          tip("Chaque vache repérée est suivie d'une image à l'autre ; ses embeddings sont moyennés au fil des images, en ignorant les vues médiocres (coupée par le bord, trop petite ou mal détectée), donc sa reconnaissance se stabilise en la filmant quelques secondes. Le score est celui de la photo du troupeau la plus proche. Les cadres arrivent avec un léger retard : le temps d'analyser l'image sur l'ordinateur."))),
+          tip("Chaque vache repérée est suivie d'une image à l'autre ; ses embeddings sont moyennés au fil des images, en ignorant les vues médiocres (coupée par le bord, trop petite ou mal détectée), donc sa reconnaissance se stabilise en la filmant quelques secondes. Le score est celui de la photo du troupeau la plus proche.           Les cadres arrivent avec un léger retard : le temps d'analyser l'image, sur ", HERE, " ou sur le serveur (voir Calcul)."))),
         list));
   }
 
@@ -367,5 +456,6 @@ export default function liveView(root, modelParam) {
   return () => {
     document.removeEventListener("visibilitychange", onVisibility);
     stop();
+              release();
   };
 }

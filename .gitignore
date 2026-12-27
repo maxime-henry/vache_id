@@ -10,6 +10,9 @@ data/
 *.pth
 *.pt
 
+# Server password and DuckDNS token (deploy/aws.ps1).
+deploy/.env
+
 .ipynb_checkpoints/
 .vscode/
 .idea/

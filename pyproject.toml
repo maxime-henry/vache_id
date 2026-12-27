@@ -8,6 +8,8 @@ dependencies = [
     "cryptography>=43",
     "fastapi>=0.115",
     "numpy>=2.0",
+    "onnx>=1.18",
+    "onnxscript>=0.5",
     "opencv-python-headless>=4.10",
     "pillow>=10.4",
     "python-multipart>=0.0.20",
@@ -21,7 +23,7 @@ dependencies = [
 vache-id = "vache_id.server:main"
 
 [dependency-groups]
-dev = ["httpx>=0.28"]
+dev = ["httpx>=0.28", "onnxruntime>=1.22"]
 
 [build-system]
 requires = ["hatchling>=1.25"]

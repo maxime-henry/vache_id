@@ -268,5 +268,43 @@ class TrackingTests(unittest.TestCase):
         self.assertIsNone(weakness(Detection((100, 0, 500, 700), 0.9), 600, 1000))
 
 
+class LoginTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        app = create_app(Path(directory.name) / "library", pretrained=False, password="foin-2026")
+        self.client = TestClient(app, base_url="https://testserver")
+
+    def test_everything_but_the_login_page_and_icons_needs_the_password(self):
+        self.assertEqual(self.client.get("/api/cows").status_code, 401)
+        page = self.client.get("/", follow_redirects=False)
+        self.assertEqual((page.status_code, page.headers["location"]), (303, "/login"))
+        self.assertEqual(self.client.get("/login").status_code, 200)
+        self.assertEqual(self.client.get("/manifest.json").status_code, 200)
+
+        wrong = self.client.post("/login", data={"password": "paille"}, follow_redirects=False)
+        self.assertEqual(wrong.headers["location"], "/login?echec=1")
+        self.assertEqual(self.client.get("/api/cows").status_code, 401)
+
+        right = self.client.post("/login", data={"password": "foin-2026"}, follow_redirects=False)
+        self.assertEqual(right.headers["location"], "/")
+        self.assertIn("HttpOnly", right.headers["set-cookie"])
+        self.assertIn("Secure", right.headers["set-cookie"])
+        self.assertEqual(self.client.get("/api/cows").json(), [])
+        self.assertEqual(self.client.get("/").status_code, 200)
+
+    def test_the_offline_page_is_public_and_points_to_the_wake_page(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        app = create_app(Path(directory.name) / "library", pretrained=False, password="foin-2026",
+                         wake_url="https://wake.example/?a=1&b=2")
+        client = TestClient(app, base_url="https://testserver")
+        self.assertEqual(client.get("/sw.js").status_code, 200)
+        page = client.get("/offline")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('data-wake="https://wake.example/?a=1&amp;b=2"', page.text)
+        self.assertIn('data-wake=""', self.client.get("/offline").text)
+
+
 if __name__ == "__main__":
     unittest.main()

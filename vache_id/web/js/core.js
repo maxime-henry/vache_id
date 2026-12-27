@@ -7,7 +7,9 @@ export const TOUCH = matchMedia("(hover: none) and (pointer: coarse)").matches;
 export const MEDIA_ACCEPT = ".jpg,.jpeg,.png,.webp,.bmp,.mp4,.mov,.m4v,.avi";
 export const MEDIA_PATTERN = /\.(jpe?g|png|webp|bmp|mp4|mov|m4v|avi)$/i;
 
-async function failure(response) {
+export async function failure(response) {
+  // Signed out (only when the server has a password): back to the login page.
+  if (response.status === 401) location.assign("/login");
   try {
     const { detail } = await response.json();
     if (typeof detail === "string") return detail;

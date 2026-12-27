@@ -1,0 +1,21 @@
+# Plain HTTP only redirects, and is not logged: scanners hit it constantly.
+http://{$VACHE_ID_DOMAIN} {
+	redir https://{host}{uri} 308
+}
+
+{$VACHE_ID_DOMAIN} {
+	encode gzip
+	# Only signed-in requests are logged: deploy/autostop.sh reads the log to tell activity from bots.
+	@anonymous not header Cookie *vache_id_session=*
+	log_skip @anonymous
+	log {
+		output file /var/log/caddy/activity.log {
+			roll_size 5MiB
+			roll_keep 1
+		}
+	}
+	reverse_proxy app:8765 {
+		# Video analysis and training stream their progress line by line.
+		flush_interval -1
+	}
+}

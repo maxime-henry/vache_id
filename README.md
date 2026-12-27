@@ -67,6 +67,72 @@ Each cow's embeddings are averaged over its good views, so keep a cow in frame f
 seconds for a stable answer. The name uses the model's saved threshold and a margin of 0.05;
 the screen stays awake while filming, and the camera stops when you leave the page.
 
+#### From anywhere, with Tailscale (recommended)
+
+[Tailscale](https://tailscale.com) (free for personal use) links the phone to the computer
+from any network, 4G included, with a real HTTPS certificate: no Wi-Fi requirement, no
+Safari warning, and only your own devices can reach the app.
+
+1. Install Tailscale on the computer (`winget install Tailscale.Tailscale`) and on the
+   iPhone (App Store), and sign in with the same account on both.
+2. In the [admin console](https://login.tailscale.com/admin/dns), keep **MagicDNS** on and
+   enable **HTTPS Certificates**.
+3. Start the app normally (it stays on `127.0.0.1`, no `--host` nor `--https` needed), then
+   publish it once to your devices:
+
+   ```powershell
+   uv run vache-id
+   tailscale serve --bg 8765
+   ```
+
+4. `tailscale serve status` prints the address, for example
+   `https://mon-pc.tail1234.ts.net`. Open it in Safari on the iPhone (Tailscale switched
+   on) and use **Share → Sur l'écran d'accueil**.
+
+The `serve` setting survives reboots; only `uv run vache-id` has to be running, so the
+computer must stay on and awake. `tailscale serve reset` stops publishing.
+
+#### On an AWS server, switched on only when needed
+
+`deploy\aws.ps1` runs the app on a small EC2 server (`t4g.small`: 2 vCPU, 2 GB) with a real
+HTTPS address and a password. Switched off, only its 16 GB disk and its fixed IP are billed
+(about $5 a month); switched on, it costs about 2 cents an hour, up to about 8 cents while
+the live camera or training keeps both CPUs busy (T4g CPU credits). The server switches itself
+off after 30 minutes without a signed-in request (bots probing the address do not count).
+Training there is slow (2 CPUs): train on the computer and send the result with `push-data`.
+
+1. Install the [AWS CLI](https://aws.amazon.com/cli/) and sign in with `aws login`.
+2. Create the server and send the herd. The first run creates `deploy\.env` (never
+   committed) with a generated password, then a fixed IP whose
+   [sslip.io](https://sslip.io) name (for example `15-237-1-2.sslip.io`) gets a Let's
+   Encrypt certificate:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\deploy\aws.ps1 setup
+   powershell -ExecutionPolicy Bypass -File .\deploy\aws.ps1 push-data
+   ```
+
+3. Open the printed `https://…sslip.io` address in Safari, sign in with the password from
+   `deploy\.env`, then **Share → Sur l'écran d'accueil**.
+
+Day to day, just open the app. When the server is off, the app's address shows **Démarrer le
+serveur** instead of an error (a service worker keeps that page on the phone, so open the app
+once while the server is on); it asks for the password the first time, and about a minute later
+the app opens by itself. The button calls the **wake page** (its address is `WAKE_URL` in
+`deploy\.env`), which can also be opened directly: when the server is off it asks for the same
+password and shows the same button; when the server is already on it goes straight to the app. It
+is an AWS Lambda function allowed only to start this server and read its state, and stays within
+the Lambda free tier. Nothing else ever starts the server. From the computer, `start`
+does the same and `stop` switches it off right away. The other commands are
+`status`, `deploy` (send code changes), `wake` (update the wake page, for example after
+changing the password; run `deploy` after it if its address changed), `pull-data` (bring the server's herd back to
+`data\library`, the old one is kept as a backup), `logs`, `ssh` and `remove`. The server keeps
+its own library: after adding cows from the phone, `pull-data` before training on the
+computer, then `push-data`.
+
+The app asks for a password whenever `VACHE_ID_PASSWORD` is set; without it (the default)
+it opens directly as before.
+
 ## First run
 
 1. **Modèles → Ajouter** on DINOv2. The weights (about 88 MB) download once. DINOv2 already
