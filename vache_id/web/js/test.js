@@ -2,8 +2,8 @@ import { fingerprint, scatter } from "./charts.js";
 import { cowProfileSummary } from "./cow-profile.js";
 import {
   DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, busy, button, cowColor, cowLabel, cowNumberInput, date,
-  decide as rule, dropTarget, empty, filePicker, h, localTools, numberCow, percent, progress, refresh, score,
-  segmented, store, tip, toast, ndjson, photoUrl, put, waiting } from "./core.js";
+  decide as rule, dropTarget, empty, filePicker, h, localTools, numberCow, percent, progress, refresh, reveal,
+  revealWhen, score, segmented, store, tip, toast, ndjson, photoUrl, put, waiting } from "./core.js";
 import { COMPUTE_KEY, DEVICE_LABEL, HERE, openLocal, preferredCompute } from "./ondevice.js";
 
 const TOP_FEATURES = 20;
@@ -29,6 +29,9 @@ export default function photoView(root, modelParam) {
   root.append(toolbar, drop, results);
 
   const model = () => store.modelOptions.find((item) => item.id === state.modelId);
+  // The threshold and the margin only change the verdicts: they show up with the first capture.
+  let tuning = [];
+  const renderTuning = () => tuning.forEach((element) => reveal(element, Boolean(state.run && !state.run.error)));
 
   function renderToolbar() {
     const current = model();
@@ -62,21 +65,7 @@ export default function photoView(root, modelParam) {
         renderVerdicts();
       },
     });
-    put(toolbar,
-      h("label", { class: "field grow" }, h("span", { class: "field-label" }, "Modèle",
-        tip("Le réseau qui transforme chaque image en embedding (une liste de 512 nombres). Chaque modèle a son propre threshold et son propre index des photos du troupeau : changer de modèle relance l'analyse.")),
-      select),
-      h("div", { class: "field" },
-        h("span", { class: "field-label" }, "Calcul des photos",
-          tip(`Sur ${HERE} : la photo reste ici et le modèle utilise le dernier troupeau enregistré sur l'appareil. `,
-            "Le serveur est nécessaire pour les vidéos, l'analyse détaillée et l'ajout au troupeau.")),
-        store.offline ? h("span", {}, `${DEVICE_LABEL} · hors ligne`)
-          : segmented([{ value: "device", label: DEVICE_LABEL }, { value: "server", label: "Serveur" }], state.compute, (value) => {
-            if (state.compute === value) return;
-            state.compute = value;
-            localStorage.setItem(COMPUTE_KEY, value);
-            if (state.run && !isVideo(state.run.file)) start(state.run.file);
-          })),
+    tuning = [
       h("label", { class: "field grow" },
         h("span", { class: "field-label" }, "Threshold de décision",
           tip(h("b", {}, "Score de similarité minimum"), " pour accepter la vache la plus proche. En dessous, la capture est déclarée « vache inconnue ».",
@@ -92,7 +81,25 @@ export default function photoView(root, modelParam) {
           marginValue),
         marginRange),
       h("div", { class: "toolbar-action" }, save),
+    ];
+    put(toolbar,
+      h("label", { class: "field grow" }, h("span", { class: "field-label" }, "Modèle",
+        tip("Le réseau qui transforme chaque image en embedding (une liste de 512 nombres). Chaque modèle a son propre threshold et son propre index des photos du troupeau : changer de modèle relance l'analyse.")),
+      select),
+      h("div", { class: "field" },
+        h("span", { class: "field-label" }, "Calcul des photos",
+          tip(`Sur ${HERE} : la photo reste ici et le modèle utilise le dernier troupeau enregistré sur l'appareil. `,
+            "Le serveur est nécessaire pour les vidéos, l'analyse détaillée et l'ajout au troupeau.")),
+        store.offline ? h("span", {}, `${DEVICE_LABEL} · hors ligne`)
+          : segmented([{ value: "device", label: DEVICE_LABEL }, { value: "server", label: "Serveur" }], state.compute, (value) => {
+            if (state.compute === value) return;
+            state.compute = value;
+            localStorage.setItem(COMPUTE_KEY, value);
+            if (state.run && !isVideo(state.run.file)) start(state.run.file);
+          })),
+      tuning,
     );
+    renderTuning();
   }
 
   function choose(modelId) {
@@ -208,6 +215,7 @@ export default function photoView(root, modelParam) {
   function renderResults() {
     const run = state.run;
     drop.classList.toggle("compact", Boolean(run));
+    renderTuning();
     if (!run) return put(results);
     if (run.error) {
       return put(results, h("div", { class: "card notice error" }, h("strong", {}, "Impossible de traiter cette capture. "), run.error));
@@ -625,6 +633,7 @@ export default function photoView(root, modelParam) {
     const saved = run.saved.get(cow.track);
     const input = cowNumberInput({ required: true, enterKeyHint: "done", "aria-label": "Numéro de boucle" });
     const save = h("button", { class: "button primary small", type: "submit" }, "Enregistrer");
+    revealWhen(save, () => Boolean(input.value), input);
     const undo = button("Annuler l'ajout", () => busy(undo, async () => {
       await api(`/cows/${saved.id}`, { method: "DELETE" });
       run.saved.delete(cow.track);
@@ -680,6 +689,7 @@ export default function photoView(root, modelParam) {
         : result.added ? `${result.added} ${result.added === 1 ? "vue ajoutée" : "vues ajoutées"} à ${cowLabel(target)}.` : "Ces vues sont déjà dans le troupeau.");
       if (fresh) renderDecision();
     }, "Ajout…"), "secondary");
+    revealWhen(add, () => Boolean(choice.value), choice);
     return h("div", { class: "enroll" },
       h("span", { class: "field-label" }, "Confirmez l'identité pour enrichir le troupeau",
         tip("Ajouter la capture au troupeau ne ré-entraîne pas le modèle : les meilleures vues de cette vache (jusqu'à 6) rejoignent simplement la galerie de comparaison. L'effet est donc immédiat pour les prochains tests.")),

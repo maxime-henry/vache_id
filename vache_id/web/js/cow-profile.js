@@ -1,4 +1,4 @@
-import { api, busy, button, field, h, put, refresh, store, toast } from "./core.js";
+import { api, busy, button, field, h, put, refresh, reveal, revealWhen, store, toast } from "./core.js";
 
 const TEATS = [
   ["AVG", "Avant gauche"], ["AVD", "Avant droit"],
@@ -58,11 +58,14 @@ export function cowProfileEditor(cow, onSave) {
   const endNote = h("p", { class: "caption", "aria-live": "polite" });
   const selected = new Set();
   const saveBirth = h("button", { type: "submit", class: "button secondary" }, "Enregistrer la fiche");
-  const apply = h("button", { type: "submit", class: "button primary", disabled: true }, "Enregistrer l’exclusion");
+  const apply = h("button", { type: "submit", class: "button primary" }, "Enregistrer l’exclusion");
   const clear = button("Retirer l’exclusion", () => {
     if (!confirm("Retirer la consigne d’exclusion des trayons sélectionnés ?")) return;
     save(clear, { milk_exclusions: Object.fromEntries([...selected].map((key) => [key, null])) });
-  }, "secondary", { disabled: true });
+  }, "secondary");
+  const teatActions = h("div", { class: "profile-fields" }, field("Durée (jours)", duration), endNote, h("div", { class: "row" }, apply, clear));
+  const edited = () => (name.value.trim() || null) !== (cow.name ?? null) || (birth.value || null) !== (cow.birth_date ?? null);
+  revealWhen(saveBirth, edited, name, birth);
 
   async function save(control, body) {
     birthFields.disabled = teatFields.disabled = true;
@@ -77,10 +80,11 @@ export function cowProfileEditor(cow, onSave) {
     }
   }
 
+  // The duration and the buttons only show up once a teat is picked; removal only for a teat with a recorded exclusion.
   function updateActions() {
     const valid = duration.validity.valid;
-    apply.disabled = !selected.size || !valid;
-    clear.disabled = ![...selected].some((key) => cow.milk_exclusions[key]);
+    reveal(teatActions, selected.size > 0);
+    reveal(clear, [...selected].some((key) => cow.milk_exclusions[key]));
     put(endNote, valid ? `Aujourd’hui compte comme jour 1. Dernier jour inclus : ${profileDate(calendarDate(duration.valueAsNumber - 1))}.`
       : "Saisissez un nombre entier de jours entre 1 et 999.");
   }
@@ -96,17 +100,18 @@ export function cowProfileEditor(cow, onSave) {
       tile.setAttribute("aria-pressed", String(selected.has(key)));
       updateActions();
     }),
-    field("Durée (jours)", duration), endNote, h("div", { class: "row" }, apply, clear));
+    teatActions);
   updateActions();
   return h("section", { class: "card cow-profile" },
     h("h2", { tabIndex: -1 }, "Fiche de la vache"),
     h("form", { onSubmit: (event) => {
       event.preventDefault();
+      if (saveBirth.hidden || saveBirth.disabled) return;
       save(saveBirth, { name: name.value.trim() || null, birth_date: birth.value || null });
     } }, birthFields),
     h("form", { onSubmit: (event) => {
       event.preventDefault();
-      if (apply.disabled) return;
+      if (!selected.size || apply.disabled) return;
       const end = calendarDate(duration.valueAsNumber - 1);
       if ([...selected].some((key) => cow.milk_exclusions[key] > end)
           && !confirm("Cette durée raccourcit une exclusion enregistrée. Confirmer ?")) return;

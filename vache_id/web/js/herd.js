@@ -1,7 +1,7 @@
 import {
   MEDIA_PATTERN, TOUCH, api, busy, button, cowLabel, cowNumberInput, dropTarget, empty, field, filePicker, h, hero,
   isCowNumber, keepAwake, localTools, ndjson, numberCow, photoUrl,
-  progress, refresh, score, store, tip, toast, put, waiting } from "./core.js";
+  progress, refresh, reveal, revealWhen, score, store, tip, toast, put, waiting } from "./core.js";
 import { activeMilkExclusions, cowProfileEditor, profileDate } from "./cow-profile.js";
 
 const UPLOAD_CHUNK = 8;
@@ -84,15 +84,18 @@ function listView(root) {
     herdFilter = key;
     renderCows();
   }, "secondary small") }));
+  const filterGroup = h("div", { class: "row herd-filters", role: "group", "aria-label": "Filtrer le troupeau", hidden: true },
+    filters.map(({ control }) => control));
   const directory = h("section", { class: "herd-directory", "aria-labelledby": "herd-directory-title", tabIndex: -1 },
     h("h2", { id: "herd-directory-title" }, "Registre du troupeau"),
-    h("div", { class: "row herd-filters", role: "group", "aria-label": "Filtrer le troupeau" }, filters.map(({ control }) => control)),
+    filterGroup,
     field("Rechercher une vache", search), found, initial, rows);
   const folder = filePicker({ multiple: true, directory: true, onFiles: importFolder });
   const films = filePicker({ multiple: true, onFiles: census });
   const number = cowNumberInput({ "aria-label": "Numéro de boucle", required: true });
   const name = h("input", { placeholder: "Nom (facultatif)", "aria-label": "Nom (facultatif)", maxLength: 80 });
   const saveCow = h("button", { class: "button primary", type: "submit" }, "Créer la fiche");
+  revealWhen(saveCow, () => Boolean(number.value), number);
   const create = h("form", {
     class: "row herd-create", hidden: true,
     onSubmit: (event) => {
@@ -424,7 +427,16 @@ function listView(root) {
 
   const slots = {};
   const view = {
-    update: () => { censusButton.disabled = Boolean(lastCensus && !lastCensus.done); renderReport(); },
+    update: () => {
+      // A running census reports below; the setup comes back once it is over.
+      const running = Boolean(lastCensus && !lastCensus.done);
+      if (running && !setup.hidden) {
+        setup.hidden = true;
+        openCensus.setAttribute("aria-expanded", "false");
+      }
+      reveal(openCensus, !running);
+      renderReport();
+    },
     stage: () => renderStage(),
   };
   censusView = view;
@@ -514,6 +526,7 @@ function listView(root) {
   function numberForm(cow) {
     const input = cowNumberInput({ required: true, enterKeyHint: "done", "aria-label": `Numéro de ${cowLabel(cow)}` });
     const save = h("button", { class: "button primary small", type: "submit" }, "Valider");
+    revealWhen(save, () => Boolean(input.value), input);
     return h("form", {
       class: "name-form",
       onSubmit: (event) => {
@@ -537,10 +550,10 @@ function listView(root) {
         h("span", { class: "herd-identity" },
           h("strong", {}, cow.number ?? `Sans numéro #${cow.id}`),
           cow.name ? h("span", {}, cow.name) : null),
-        h("span", { class: "herd-birth caption" }, cow.birth_date ? `Née le ${profileDate(cow.birth_date)}` : "Naissance non renseignée"),
+        h("span", { class: "herd-birth caption" }, cow.birth_date ? `Née le ${profileDate(cow.birth_date)}` : null),
         h("span", { class: "herd-milk caption" }, exclusions.length
           ? [h("strong", {}, "Lait à écarter"), ...exclusions.map(([key, end]) => h("span", {}, `${key} · jusqu’au ${profileDate(end)}`))]
-          : !cow.milk_exclusions ? "Consignes indisponibles" : "Aucune exclusion active"),
+          : !cow.milk_exclusions ? "Consignes indisponibles" : null),
         h("span", { class: "herd-photos caption" }, plural(cow.photos, "photo", "photos")),
         h("span", { class: "herd-chevron", "aria-hidden": "true" }, "›")),
       herdFilter === "pending" ? numberForm(cow) : null);
@@ -566,10 +579,15 @@ function listView(root) {
       const selected = herdFilter === key;
       control.textContent = `${label} · ${included.length}`;
       control.setAttribute("aria-pressed", String(selected));
+      // An empty filter only stays while selected, to step back from it.
+      control.hidden = !included.length && !selected;
       if (selected) results = query ? included.filter(([cow]) => searchKey(cowLabel(cow)).includes(query)) : included;
     }
-    found.textContent = results.length ? plural(results.length, "vache affichée", "vaches affichées")
-      : query ? "Aucune vache ne correspond à cette recherche." : "Aucune vache dans cette liste.";
+    directory.hidden = !store.cows.length;
+    filterGroup.hidden = filters.every(({ key, control }) => key === "all" || control.hidden);
+    found.textContent = !results.length
+      ? query ? "Aucune vache ne correspond à cette recherche." : "Aucune vache dans cette liste."
+      : query || herdFilter !== "all" ? plural(results.length, "vache affichée", "vaches affichées") : "";
     rows.hidden = !results.length;
     put(rows, results.map(([cow, exclusions]) => cowRow(cow, exclusions)));
   }
@@ -607,9 +625,10 @@ function cowView(root, cowId) {
   const picker = filePicker({ multiple: true, onFiles: add });
   const tag = cowNumberInput({ required: true, "aria-label": "Numéro de boucle" });
   const saveTag = h("button", { type: "submit", class: "button primary small" }, "Enregistrer le numéro");
+  const checkTag = revealWhen(saveTag, () => Boolean(tag.value) && tag.value !== cow?.number, tag);
   const editTag = h("form", { class: "inline-form", hidden: true, onSubmit: (event) => {
     event.preventDefault();
-    if (saveTag.disabled) return;
+    if (saveTag.hidden || saveTag.disabled) return;
     busy(saveTag, async () => {
       const numbered = await numberCow(cow, tag.value);
       if (!numbered) return;
@@ -632,13 +651,16 @@ function cowView(root, cowId) {
     if (!editTag.hidden) {
       tag.value = cow.number ?? "";
       tag.select();
+      checkTag();
     }
   }, "secondary", { "aria-expanded": "false" });
   const target = h("select");
+  const mergeSubmit = h("button", { class: "button primary small", type: "submit" }, "Fusionner");
   const merge = h("form", {
     class: "inline-form", hidden: true,
     onSubmit: (event) => { event.preventDefault(); mergeInto(); },
-  }, target, h("button", { class: "button primary small", type: "submit" }, "Fusionner"));
+  }, target, mergeSubmit);
+  const checkMerge = revealWhen(mergeSubmit, () => Boolean(target.value), target);
   const mergeButton = button("Fusionner avec…", () => { merge.hidden = !merge.hidden; if (!merge.hidden) target.focus(); }, "secondary",
     { title: "La même vache enregistrée deux fois : réunir ses photos dans une seule fiche." });
   const remove = button("Supprimer la vache", () => busy(remove, async () => {
@@ -647,11 +669,20 @@ function cowView(root, cowId) {
     toast(`${cowLabel(cow)} a été supprimée.`);
     location.hash = "#/herd";
   }), "destructive");
+  // Without hover, the move and remove controls of every photo would crowd the grid: they show up on request,
+  // except on the photos the herd check flagged.
+  let managing = false;
+  const manage = button("Gérer les photos", () => {
+    managing = !managing;
+    manage.textContent = managing ? "Terminé" : "Gérer les photos";
+    renderPhotos();
+  }, "secondary small");
+  const photoHead = h("div", { class: "row between photo-head", hidden: true }, h("h2", {}, "Photos"), manage);
   root.append(
     h("a", { class: "back", href: "#/herd" }, "‹ Troupeau"),
     h("header", { class: "hero" }, h("div", {}, title, lead),
       h("div", { class: "hero-actions" }, button("Ajouter des photos ou une vidéo", () => picker.click()), editNumber, mergeButton, remove, picker)),
-    editTag, merge, profile, status, grid,
+    editTag, merge, profile, status, photoHead, grid,
   );
   dropTarget(root, add);
 
@@ -732,11 +763,18 @@ function cowView(root, cowId) {
     editNumber.textContent = cow.unnamed ? "Donner un numéro" : "Modifier le numéro";
     mergeButton.hidden = !others.length;
     put(target, h("option", { value: "" }, "Même vache que…"), others.map((item) => h("option", { value: item.id }, cowLabel(item))));
+    checkMerge();
     lead.textContent = `${cow.photos} photo${cow.photos > 1 ? "s" : ""} · ${cow.unnamed
       ? "Cette vache n'a pas encore de numéro : donnez-lui celui de sa boucle. S'il existe déjà, les deux fiches sont réunies."
       : TOUCH
         ? "Ajoutez des photos ou de courtes vidéos depuis l'appareil photo ou la photothèque."
         : "Déposez des photos ou de courtes vidéos n'importe où sur cette page."} Les vidéos ajoutent environ une image par seconde (30 au maximum).`;
+    renderPhotos();
+  }
+
+  function renderPhotos() {
+    const others = store.cows.filter((item) => item.id !== cowId);
+    photoHead.hidden = !TOUCH || !photos.length;
     if (!photos.length) {
       put(grid, empty("Aucune photo", "Ajoutez plusieurs photos prises sous différents angles, à des jours et sous des éclairages différents."));
       return;
@@ -750,6 +788,7 @@ function cowView(root, cowId) {
         h("figcaption", suspect ? {
           title: `Détonne parmi ses photos : ${score(suspect.fit)} de similarité moyenne, contre ${score(suspect.usual)} d'habitude · ${photo.source}`,
         } : {}, suspect ? `À vérifier${near ? ` · proche de ${cowLabel(near)}` : ""}` : photo.source));
+      if (TOUCH && !managing && !suspect) return tile;
       const move = h("select", {
         class: "photo-move", title: "Déplacer vers une autre vache", "aria-label": "Déplacer vers une autre vache",
         onChange: () => { if (move.value) movePhoto(photo, tile, move.value); },

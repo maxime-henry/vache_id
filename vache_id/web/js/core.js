@@ -272,6 +272,22 @@ export async function busy(element, task, label) {
   }
 }
 
+// Controls show up once they can be used instead of waiting grayed out, and slide in when they do.
+export function reveal(element, shown) {
+  if (shown && element.hidden) element.classList.add("appear");
+  element.hidden = !shown;
+  return element;
+}
+
+// reveal() kept in step with the fields `ready` reads. Call the returned check after setting a field from code.
+export function revealWhen(element, ready, ...fields) {
+  const check = () => reveal(element, ready());
+  // Some pickers (dates on iOS) only report on "change".
+  for (const source of fields) for (const type of ["input", "change"]) source.addEventListener(type, check);
+  check();
+  return check;
+}
+
 export function segmented(options, value, onChange) {
   const control = h("div", { class: "segmented", role: "radiogroup" });
   const render = (selected) => {

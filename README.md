@@ -279,7 +279,8 @@ it opens directly as before.
    report, choose **Numéroter les nouvelles vaches** to
    jump to **Sans numéro** and enter each ear tag number. If a number already exists, confirm
    before merging the two records. On a cow's page, **Fusionner avec…** merges duplicates and
-   **Déplacer…** on a photo moves it to the right cow (or to a new cow without number). Number or
+   **Déplacer…** on a photo moves it to the right cow (or to a new cow without number); on a phone,
+   tap **Gérer les photos** first (photos flagged by the herd check show it directly). Number or
    merge those cows before training: a cow recorded twice teaches the model to tell it apart
    from itself.
 

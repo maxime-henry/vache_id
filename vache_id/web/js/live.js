@@ -1,6 +1,6 @@
 import {
   DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, busy, button, cowColor, date, decide, empty, h, ndjson, photoUrl,
-  localTools, progress, put, refresh, score, segmented, store, tip, toast, waiting } from "./core.js";
+  localTools, progress, put, refresh, reveal, score, segmented, store, tip, toast, waiting } from "./core.js";
 import { COMPUTE_KEY, DEVICE_LABEL, HERE, openLocal, preferredCompute, release } from "./ondevice.js";
 import { cowProfileSummary } from "./cow-profile.js";
 
@@ -55,6 +55,11 @@ export default function liveView(root, modelParam, onCapture) {
   const rate = h("span", { class: "caption live-rate" });
   const footer = h("div", { class: "row between live-controls" }, controls, rate);
   const list = h("div", { class: "live-cows" });
+  // Shows up with the camera, and keeps the cows seen once it stops.
+  const seen = h("section", { class: "card", hidden: true },
+    h("div", { class: "card-head" }, h("h2", {}, "Vaches en vue",
+      tip("Chaque vache repérée est suivie d'une image à l'autre ; ses embeddings sont moyennés au fil des images, en ignorant les vues médiocres (coupée par le bord, trop petite ou mal détectée), donc sa reconnaissance se stabilise en la filmant quelques secondes. Le score est celui de la photo du troupeau la plus proche.           Les cadres arrivent avec un léger retard : le temps d'analyser l'image, sur ", HERE, " ou sur le serveur (voir Calcul)."))),
+    list);
   const initial = h("div", { class: "card loading-card", role: "status" }, waiting("Chargement des modèles…"));
   const content = h("div", {}, initial);
 
@@ -107,12 +112,13 @@ export default function liveView(root, modelParam, onCapture) {
   function renderControls() {
     stage.classList.toggle("idle", !state.stream);
     footer.hidden = !state.running;
+    // Until the picture arrives, stopping is the only thing to do.
     const snapshot = button("Prendre une photo", () => busy(snapshot, capture), "primary",
-      { disabled: !state.stream || !video.videoWidth });
+      { hidden: !state.stream || !video.videoWidth });
     put(controls,
       snapshot,
       button("Arrêter", stop, "secondary"),
-      button("Réinitialiser le suivi", reset, "plain", { disabled: !state.stream }));
+      state.stream ? button("Réinitialiser le suivi", reset, "plain") : null);
     if (state.running && !state.stream) {
       put(cover, h("div", { role: "status" }, waiting("Ouverture de la caméra…")));
       renderRate();
@@ -176,10 +182,9 @@ export default function liveView(root, modelParam, onCapture) {
   }
 
   function renderList() {
+    reveal(seen, state.running || state.tracks.size > 0);
     if (!state.tracks.size) {
-      return put(list, h("p", { class: "muted" }, state.running
-        ? "Aucune vache repérée pour l'instant. Approchez-vous ou cadrez une vache entière."
-        : "Démarrez la caméra : les vaches repérées s'affichent ici, avec leur identité."));
+      return put(list, h("p", { class: "muted" }, "Aucune vache repérée pour l'instant. Approchez-vous ou cadrez une vache entière."));
     }
     const rows = [...state.tracks.values()]
       .sort((a, b) => Number(state.visible.has(b.cow.track)) - Number(state.visible.has(a.cow.track)) || b.last - a.last)
@@ -487,10 +492,7 @@ export default function liveView(root, modelParam, onCapture) {
     put(content,
       toolbar,
       h("section", { class: "card live-card" }, stage, footer),
-      h("section", { class: "card" },
-        h("div", { class: "card-head" }, h("h2", {}, "Vaches en vue",
-          tip("Chaque vache repérée est suivie d'une image à l'autre ; ses embeddings sont moyennés au fil des images, en ignorant les vues médiocres (coupée par le bord, trop petite ou mal détectée), donc sa reconnaissance se stabilise en la filmant quelques secondes. Le score est celui de la photo du troupeau la plus proche.           Les cadres arrivent avec un léger retard : le temps d'analyser l'image, sur ", HERE, " ou sur le serveur (voir Calcul)."))),
-        list));
+      seen);
   }
 
   document.addEventListener("visibilitychange", onVisibility);
