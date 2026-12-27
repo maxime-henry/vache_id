@@ -31,7 +31,7 @@ from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from vache_id import detection as cow_detection
-from vache_id.census import FALLBACK_THRESHOLD, NEW_COW_VIEWS, Views, decide
+from vache_id.census import FALLBACK_THRESHOLD, NEW_COW_VIEWS, Views, decide, view_flaw
 from vache_id.detection import SERVER_PROPOSALS, Detection, Detector, animal_labels, main_box, weakness
 from vache_id.engine import Engine, Gallery, default_device
 from vache_id.evaluation import group_of, herd_health, herd_report, summary
@@ -169,7 +169,8 @@ class Sighting:
     vector: np.ndarray
     weakness: str | None
     track: Track
-
+    # Why this view should not join the herd (census.view_flaw), on top of `weakness`.
+    flaw: str | None = None
 
 def _line(event: dict) -> str:
     return json.dumps(event, separators=(",", ":")) + "\n"
@@ -335,14 +336,16 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
         vectors = engine.embed(model_id, crops)
         weak = [weakness(item, image.width, image.height) for item in detections] or [None]
         tracks = tracker.update(boxes, vectors, [flaw is None for flaw in weak])
-        return [Sighting(*values) for values in zip([*detections] or [None], boxes, crops, vectors, weak, tracks)]
+        flaws = [view_flaw(crop, box, boxes) for crop, box in zip(crops, boxes)]
+        return [Sighting(*values) for values in zip([*detections] or [None], boxes, crops, vectors, weak, tracks, flaws)]
 
     def keep(views: Views, sighting: Sighting, source: str) -> None:
         """Keep a view of a followed cow. It is good enough for the herd only when a cow was really detected
-        (unless no detector is used at all) and is not cut, tiny or doubtful."""
+        (unless no detector is used at all), is not cut, tiny or doubtful, and shows one cow clearly enough."""
         detection = sighting.detection
         views.add(sighting.track.id, sighting.crop, detection.score if detection else 1.0, source,
-                  sighting.weakness is None and (detection is not None or engine.detector is None))
+                  sighting.weakness is None and sighting.flaw is None
+                  and (detection is not None or engine.detector is None))
 
     @app.get("/api/status")
     def status() -> dict:
@@ -580,7 +583,8 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
             capture.used = time.monotonic()
         views = capture.views.images(body.track)
         if not views:
-            raise HTTPException(400, "Aucune bonne vue de cette vache à ajouter (coupée, trop petite ou mal détectée).")
+            raise HTTPException(400, "Aucune bonne vue de cette vache à ajouter (coupée, trop petite, mal détectée, "
+                                     "sombre, floue ou mêlée à une autre vache).")
         if body.cow_id is not None:
             library.cow(body.cow_id)
         result = library.enroll(body.cow_id, views)
@@ -678,7 +682,8 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                   "preview": _preview(cover, None, CENSUS_PREVIEW) if cover else None,
                   "action": "skipped", "cow_id": None, "name": None, "added": 0, "reason": None}
         if not images:
-            result["reason"] = "aucune bonne vue (coupée par le bord, trop petite ou mal détectée)"
+            result["reason"] = ("aucune bonne vue (coupée par le bord, trop petite, mal détectée, sombre, floue ou "
+                                "mêlée à une autre vache)")
         elif outcome == "unsure":
             result["reason"] = f"hésite entre {matches[0]['name']} et {matches[1]['name']}"
         elif outcome == "unknown" and len(images) < needed:

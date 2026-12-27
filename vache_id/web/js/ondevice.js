@@ -3,7 +3,12 @@
 // only hands over the exported models, downloaded once and kept in the phone's cache, and the herd's embeddings.
 // select() and weakness() mirror vache_id/detection.py, Tracker mirrors vache_id/tracking.py and matches() mirrors
 // server._matches: keep them in step. Their thresholds come from the server with the gallery.
-import { failure, store } from "./core.js";
+import { TOUCH, failure, ndjson, store } from "./core.js";
+
+export const COMPUTE_KEY = "vache-id-live-compute";
+export const preferredCompute = () => localStorage.getItem(COMPUTE_KEY) ?? (navigator.gpu ? "device" : "server");
+export const DEVICE_LABEL = TOUCH ? "Téléphone" : "Cet appareil";
+export const HERE = TOUCH ? "le téléphone" : "cet appareil";
 
 const CACHE = "vache-id-ondevice";
 // The detector sees what the server would: frames shrunk to this size.
@@ -78,16 +83,50 @@ async function prune(current) {
 }
 
 // The herd as last received for a model, so that the phone recognizes cows while the server is off.
-export async function keepGallery(modelId, gallery) {
+async function keepGallery(modelId, gallery) {
   const cache = await cacheStore();
   const kept = JSON.stringify({ ...gallery, kept_at: new Date().toISOString() });
   await cache?.put(`${GALLERY_PATH}${modelId}`, new Response(kept, { headers: { "Content-Type": "application/json" } }))
     .catch(() => {});
 }
 
-export async function keptGallery(modelId) {
+async function keptGallery(modelId) {
   const response = await (await cacheStore())?.match(`${GALLERY_PATH}${modelId}`);
   return response ? response.json() : null;
+}
+
+export async function openLocal(modelId, onStep, { preferKept = false, active = () => true } = {}) {
+  onStep("Chargement du troupeau", null);
+  let gallery = preferKept || store.offline ? await keptGallery(modelId) : null;
+  if (!active()) return null;
+  if (!gallery && !store.offline) {
+    const form = new FormData();
+    form.append("model_id", modelId);
+    try {
+      for await (const event of ndjson("/live/gallery", form)) {
+        if (!active()) return null;
+        if (event.type === "locating" || event.type === "indexing") {
+          const label = event.type === "locating" ? "Détection sur les photos du troupeau" : "Indexation du troupeau";
+          onStep(`${label} · ${event.done} sur ${event.total}`, event.done / Math.max(event.total, 1));
+        } else if (event.type === "preparing") {
+          onStep(`Préparation du modèle pour ${HERE}`, null);
+        } else if (event.type === "gallery") {
+          gallery = event;
+        }
+      }
+      if (!gallery) throw new Error("Le serveur n'a pas envoyé le troupeau.");
+      await keepGallery(modelId, gallery);
+    } catch (error) {
+      // A network failure can still be handled with the last saved herd.
+      if (!(error instanceof TypeError)) throw error;
+      gallery = await keptGallery(modelId);
+      if (!gallery) throw error;
+    }
+  }
+  if (!active()) return null;
+  if (!gallery) throw new Error(`Aucun troupeau enregistré sur ${HERE} pour ce modèle : lancez une analyse sur l'appareil avec le serveur allumé.`);
+  const local = await prepare(gallery, onStep, active);
+  return local && active() ? { local, kept: gallery.kept_at } : null;
 }
 
 async function open(ort, url, provider, onProgress) {
@@ -336,10 +375,10 @@ class Recognizer {
     return found;
   }
 
-  async detect(video, width, height) {
+  async detect(source, width, height) {
     const context = this.frameCanvas.getContext("2d", { willReadFrequently: true });
     Object.assign(this.frameCanvas, { width, height });
-    context.drawImage(video, 0, 0, width, height);
+    context.drawImage(source, 0, 0, width, height);
     const { data } = context.getImageData(0, 0, width, height);
     const plane = width * height;
     const input = new Float32Array(3 * plane);
@@ -367,11 +406,11 @@ class Recognizer {
   }
 
   // Crops come from the full-size camera image, like herd photos: sharper than the shrunk detector frame.
-  async embed(video, boxes, scale) {
-    const size = this.size, width = video.videoWidth, height = video.videoHeight;
+  async embed(source, boxes, scale, width, height) {
+    const size = this.size;
     Object.assign(this.cropCanvas, { width, height });
     const context = this.cropCanvas.getContext("2d", { willReadFrequently: true });
-    context.drawImage(video, 0, 0, width, height);
+    context.drawImage(source, 0, 0, width, height);
     const plane = size * size;
     const input = new Float32Array(3 * plane * boxes.length);
     boxes.forEach(([x1, y1, x2, y2], index) => {
@@ -387,18 +426,18 @@ class Recognizer {
   }
 
   // Same answer as POST /api/live/{id}/frame. Without a detector the whole frame is one cow, as on the server.
-  async frame(video) {
+  async frame(source, sourceWidth = source.videoWidth, sourceHeight = source.videoHeight) {
     const started = performance.now();
-    const scale = Math.min(1, MAX_SIDE / Math.max(video.videoWidth, video.videoHeight));
-    const width = Math.round(video.videoWidth * scale), height = Math.round(video.videoHeight * scale);
-    const detections = this.rules ? await this.detect(video, width, height) : [null];
+    const scale = Math.min(1, MAX_SIDE / Math.max(sourceWidth, sourceHeight));
+    const width = Math.max(1, Math.round(sourceWidth * scale)), height = Math.max(1, Math.round(sourceHeight * scale));
+    const detections = this.rules ? await this.detect(source, width, height) : [null];
     this.index += 1;
     if (!detections.length) {
       this.tracker.update([], [], []);
       return { index: this.index, cows: [], elapsed: Math.round(performance.now() - started) };
     }
     const boxes = detections.map((item) => item?.box ?? [0, 0, width, height]);
-    const vectors = await this.embed(video, boxes, scale);
+    const vectors = await this.embed(source, boxes, scale, sourceWidth, sourceHeight);
     const weak = detections.map((item) => (item ? weakness(item, width, height, this.rules) : null));
     const tracks = this.tracker.update(boxes, vectors, weak.map((flaw) => flaw == null));
     const cows = tracks.map((track, index) => {
@@ -413,13 +452,31 @@ class Recognizer {
     });
     return { index: this.index, cows, elapsed: Math.round(performance.now() - started) };
   }
+
+  async photo(file) {
+    const image = await createImageBitmap(file);
+    try {
+      const result = await this.frame(image, image.width, image.height);
+      const canvas = this.frameCanvas;
+      if (!this.rules) {
+        const scale = Math.min(1, MAX_SIDE / Math.max(image.width, image.height));
+        canvas.width = Math.max(1, Math.round(image.width * scale));
+        canvas.height = Math.max(1, Math.round(image.height * scale));
+        canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+      }
+      return { ...result, preview: canvas.toDataURL("image/jpeg").split(",")[1] };
+    } finally {
+      image.close();
+    }
+  }
 }
 
 // Load the runtime and both models (downloading them the first time), reporting each step to `onStep(label, progress)`.
-export async function prepare(gallery, onStep) {
+async function prepare(gallery, onStep, active) {
   onStep("Chargement du moteur d'inférence", null);
   const ort = await loadRuntime(gallery.runtime);
   const provider = await backend();
+  if (!active()) return null;
   const megabytes = (bytes) => `${Math.round(bytes / 1e6)} Mo`;
   const step = (label) => (fraction, loaded) => onStep(`${label} · ${megabytes(loaded)}`, fraction);
   const urls = [gallery.detector?.url, gallery.model.url].filter(Boolean);
@@ -429,7 +486,9 @@ export async function prepare(gallery, onStep) {
   const detector = gallery.detector
     ? await open(ort, gallery.detector.url, "wasm", step("Téléchargement du détecteur (une seule fois)"))
     : null;
+  if (!active()) return null;
   const embedder = await open(ort, gallery.model.url, provider, step("Téléchargement du modèle (une seule fois)"));
+  if (!active()) return null;
   prune(urls).catch(() => {});
   return new Recognizer({
     ort, gallery, detector: detector?.session, embedder: embedder.session,

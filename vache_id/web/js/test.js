@@ -1,15 +1,18 @@
 import { fingerprint, scatter } from "./charts.js";
 import {
-  DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, busy, button, cowColor, decide as rule, dropTarget, empty, filePicker,
+  DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, busy, button, cowColor, date, decide as rule, dropTarget, empty, filePicker,
   h, nameCow, percent, progress, refresh, score, segmented, store, tip, toast, ndjson, photoUrl, put, waiting } from "./core.js";
+import { COMPUTE_KEY, DEVICE_LABEL, HERE, openLocal, preferredCompute } from "./ondevice.js";
 
 const TOP_FEATURES = 20;
+const isVideo = (file) => file.type.startsWith("video/") || /\.(mp4|mov|m4v|avi)$/i.test(file.name);
 
 const signed = (value) => `${value >= 0 ? "+" : "−"}${Math.abs(value).toFixed(4)}`;
 const sum = (values) => values.reduce((total, value) => total + value, 0);
 
 export default function photoView(root, modelParam) {
-  const state = { modelId: null, threshold: FALLBACK_THRESHOLD, margin: DEFAULT_MARGIN, run: null, timer: null, sorted: false, fingerprint: null };
+  const state = { modelId: null, threshold: FALLBACK_THRESHOLD, margin: DEFAULT_MARGIN, compute: preferredCompute(),
+    run: null, timer: null, sorted: false, fingerprint: null };
   const initial = h("div", { class: "card loading-card", role: "status" }, waiting("Chargement des modèles…"));
   const results = h("div", { class: "results" }, initial);
   const toolbar = h("div", { class: "toolbar card", hidden: true });
@@ -36,7 +39,7 @@ export default function photoView(root, modelParam) {
       await refresh("models");
       renderToolbar();
       toast("Threshold enregistré.");
-    }), "plain small");
+    }), "plain small", { disabled: store.offline });
     save.hidden = current?.threshold != null && Math.abs(current.threshold - state.threshold) < 0.0005;
     const range = h("input", {
       type: "range", min: 0, max: 1, step: 0.005, value: state.threshold,
@@ -60,6 +63,17 @@ export default function photoView(root, modelParam) {
       h("label", { class: "field grow" }, h("span", { class: "field-label" }, "Modèle",
         tip("Le réseau qui transforme chaque image en embedding (une liste de 512 nombres). Chaque modèle a son propre threshold et son propre index des photos du troupeau : changer de modèle relance l'analyse.")),
       select),
+      h("div", { class: "field" },
+        h("span", { class: "field-label" }, "Calcul des photos",
+          tip(`Sur ${HERE} : la photo reste ici et le modèle utilise le dernier troupeau enregistré sur l'appareil. `,
+            "Le serveur est nécessaire pour les vidéos, l'analyse détaillée et l'ajout au troupeau.")),
+        store.offline ? h("span", {}, `${DEVICE_LABEL} · hors ligne`)
+          : segmented([{ value: "device", label: DEVICE_LABEL }, { value: "server", label: "Serveur" }], state.compute, (value) => {
+            if (state.compute === value) return;
+            state.compute = value;
+            localStorage.setItem(COMPUTE_KEY, value);
+            if (state.run && !isVideo(state.run.file)) start(state.run.file);
+          })),
       h("label", { class: "field grow" },
         h("span", { class: "field-label" }, "Threshold de décision",
           tip(h("b", {}, "Score de similarité minimum"), " pour accepter la vache la plus proche. En dessous, la capture est déclarée « vache inconnue ».",
@@ -85,20 +99,23 @@ export default function photoView(root, modelParam) {
 
   async function start(file) {
     if (!file) return;
-    if (store.offline) return toast("L’analyse détaillée nécessite le serveur. Utilisez le mode En direct hors ligne.", "error");
     if (!state.modelId) return toast("Ajoutez d'abord un modèle.", "error");
     pause();
+    const video = isVideo(file);
+    const device = !video && (store.offline || state.compute === "device");
     const run = state.run = {
       file, frames: [], tracks: new Map(), track: null, gallery: null, indexing: null,
-      selected: 0, follow: true, complete: false, error: null,
+      selected: 0, follow: true, complete: false, error: null, device, step: null, kept: null,
       // The server keeps each cow's good views under `capture`; `saved` maps tracks to the cows they joined.
       capture: null, newCowViews: 2, saved: new Map(),
     };
     renderResults();
-    const form = new FormData();
-    form.append("file", file);
-    form.append("model_id", state.modelId);
     try {
+      if (device) return await analyzePhoto(run);
+      if (store.offline) throw new Error("L’analyse des vidéos nécessite le serveur. Choisissez une photo pour identifier une vache hors ligne.");
+      const form = new FormData();
+      form.append("file", file);
+      form.append("model_id", state.modelId);
       for await (const event of ndjson("/recognize", form)) {
         if (run !== state.run) return;
         if (event.type === "model") {
@@ -131,6 +148,26 @@ export default function photoView(root, modelParam) {
       run.error = error.message;
       renderResults();
     }
+  }
+
+  async function analyzePhoto(run) {
+    const active = () => run === state.run && root.isConnected;
+    const step = (label, fraction) => {
+      if (!active()) return;
+      run.step = { label, fraction };
+      renderStage();
+    };
+    const loaded = await openLocal(state.modelId, step, { preferKept: true, active });
+    if (!loaded || !active()) return;
+    step(`Analyse de la photo sur ${HERE}`, null);
+    const frame = await loaded.local.photo(run.file);
+    if (!active()) return;
+    run.kept = loaded.kept;
+    run.frames.push(frame);
+    for (const cow of frame.cows) run.tracks.set(cow.track, cow);
+    run.track = frame.cows[0]?.track ?? null;
+    run.complete = true;
+    renderResults();
   }
 
   const slots = {};
@@ -183,6 +220,22 @@ export default function photoView(root, modelParam) {
     slots.play = button("Lecture", togglePlay, "secondary small");
     slots.decision = h("div", { class: "decision" });
     slots.matches = h("div", { class: "matches" });
+    const overview = h("div", { class: "grid two" },
+      h("section", { class: "card" },
+        cardHead("Vaches repérées", `Chaque vache trouvée par le détecteur est encadrée puis reconnue séparément. Pour une vidéo, environ une image par seconde est analysée (20 au maximum) et chaque vache est suivie d'une image à l'autre : ses embeddings sont moyennés pour elle seule. ${TOUCH ? "Touchez" : "Cliquez sur"} un cadre ou une vache pour afficher son analyse.`, slots.stage),
+        slots.scene,
+        slots.tracks,
+        h("div", { class: "row between" }, slots.frameLabel, slots.play),
+        slots.film),
+      h("section", { class: "card" }, cardHead("Décision", "Le score d'une vache du troupeau est celui de sa photo la plus ressemblante. La vache au meilleur score est acceptée si ce score atteint le threshold et devance la deuxième d'au moins la marge ; sinon la réponse est « incertaine ». Pour une vidéo, les embeddings de la vache suivie sont moyennés au fil de la lecture, en ignorant les vues médiocres (vache coupée par le bord, trop petite ou mal détectée) : la décision « Final » combine toutes les bonnes vues."), slots.decision));
+    const matches = h("section", { class: "card" }, cardHead("Vaches les plus proches", "Les 5 vaches du troupeau dont une photo ressemble le plus à la vache sélectionnée. La barre montre le score de similarité, le trait noir le threshold. « Cette image seule » est le score de l'image affichée, sans la moyenne avec les autres images de la vidéo."), slots.matches);
+    if (run.device) {
+      put(results, overview, matches);
+      renderStage();
+      renderFilm();
+      renderSelected();
+      return;
+    }
     slots.compare = h("div", { class: "compare" });
     slots.canvas = h("canvas", {
       class: "fingerprint",
@@ -197,16 +250,8 @@ export default function photoView(root, modelParam) {
     slots.map = h("div", { class: "map-wrap" });
     slots.mapNote = h("p", { class: "caption" });
     put(results,
-      h("div", { class: "grid two" },
-        h("section", { class: "card" },
-          cardHead("Vaches repérées", `Chaque vache trouvée par le détecteur est encadrée puis reconnue séparément. Pour une vidéo, environ une image par seconde est analysée (20 au maximum) et chaque vache est suivie d'une image à l'autre : ses embeddings sont moyennés pour elle seule. ${TOUCH ? "Touchez" : "Cliquez sur"} un cadre ou une vache pour afficher son analyse.`, slots.stage),
-          slots.scene,
-          slots.tracks,
-          h("div", { class: "row between" }, slots.frameLabel, slots.play),
-          slots.film),
-        h("section", { class: "card" }, cardHead("Décision", "Le score d'une vache du troupeau est celui de sa photo la plus ressemblante. La vache au meilleur score est acceptée si ce score atteint le threshold et devance la deuxième d'au moins la marge ; sinon la réponse est « incertaine ». Pour une vidéo, les embeddings de la vache suivie sont moyennés au fil de la lecture, en ignorant les vues médiocres (vache coupée par le bord, trop petite ou mal détectée) : la décision « Final » combine toutes les bonnes vues."), slots.decision)),
-      h("div", { class: "grid two" },
-        h("section", { class: "card" }, cardHead("Vaches les plus proches", "Les 5 vaches du troupeau dont une photo ressemble le plus à la vache sélectionnée. La barre montre le score de similarité, le trait noir le threshold. « Cette image seule » est le score de l'image affichée, sans la moyenne avec les autres images de la vidéo."), slots.matches),
+      overview,
+      h("div", { class: "grid two" }, matches,
         h("section", { class: "card" }, cardHead("Côte à côte", "À gauche, le recadrage que le modèle a reçu (redimensionné en 224 × 224 pixels) ; à droite, la photo du troupeau dont l'embedding est le plus proche, recadrée de la même façon. C'est cette paire qui est comparée feature par feature ci-dessous."), slots.compare)),
       fingerprintCard(),
       h("section", { class: "card" },
@@ -279,7 +324,12 @@ export default function photoView(root, modelParam) {
   function renderStage() {
     const run = state.run;
     if (!run || !slots.stage) return;
-    if (run.indexing) {
+    if (run.device && run.complete) {
+      put(slots.stage, h("span", { class: "muted" }, `Analyse sur ${HERE}${run.kept ? ` · troupeau enregistré le ${date(run.kept)}` : ""}`));
+    } else if (run.step) {
+      const { label, fraction } = run.step;
+      put(slots.stage, fraction == null ? waiting(`${label}…`) : progress(fraction, label));
+    } else if (run.indexing) {
       const { type, done, total } = run.indexing;
       const label = type === "locating" ? "Détection des vaches sur les photos du troupeau" : "Indexation des photos du troupeau pour ce modèle";
       put(slots.stage, progress(done / Math.max(total, 1), `${label} · ${done} sur ${total}`));
@@ -361,16 +411,24 @@ export default function photoView(root, modelParam) {
     if (!view || !slots.scene) return;
     const { frame, cow } = view;
     slots.frameLabel.textContent = `Image ${frame.index} sur ${run.frames.length}${frame.time ? ` · ${frame.time.toFixed(1)} s` : ""}`;
+    if (!cow) {
+      renderScene(view);
+      put(slots.decision, h("p", { class: "muted" }, "Aucune vache repérée. Approchez-vous et cadrez une vache entière."));
+      put(slots.matches, h("p", { class: "muted" }, "Aucune vache à comparer."));
+      return;
+    }
     renderMatches(cow);
-    renderCompare(cow);
-    renderFingerprint(cow);
-    renderMap(cow);
+    if (!run.device) {
+      renderCompare(cow);
+      renderFingerprint(cow);
+      renderMap(cow);
+    }
     renderVerdicts();
   }
 
   function renderVerdicts() {
     const view = current();
-    if (!view || !slots.scene) return;
+    if (!view?.cow || !slots.scene) return;
     renderScene(view);
     renderTracks(view);
     renderDecision();
@@ -384,7 +442,7 @@ export default function photoView(root, modelParam) {
         .map((item) => {
         const [x1, y1, x2, y2] = item.box;
         return h("button", {
-          type: "button", class: `box${item.track === cow.track ? " active" : ""}`, title: `Afficher l'analyse de la vache n° ${item.track}`,
+          type: "button", class: `box${item.track === cow?.track ? " active" : ""}`, title: `Afficher l'analyse de la vache n° ${item.track}`,
           style: {
             left: `${x1 * 100}%`, top: `${y1 * 100}%`, width: `${(x2 - x1) * 100}%`, height: `${(y2 - y1) * 100}%`,
             "--track": cowColor(item.track),
@@ -417,13 +475,14 @@ export default function photoView(root, modelParam) {
     if (!cow.matches.length) {
       return put(slots.matches, h("p", { class: "muted" }, "Aucune photo du troupeau à comparer pour l'instant."));
     }
-    const frameScores = new Map(cow.frame_matches.map((match) => [match.cow_id, match.score]));
+    const frameScores = cow.frame_matches && new Map(cow.frame_matches.map((match) => [match.cow_id, match.score]));
     put(slots.matches, ...cow.matches.map((match, rank) => h("a", { class: "match", href: `#/herd/${match.cow_id}` },
-      h("img", { src: photoUrl(match.photo_id), alt: "", loading: "lazy", decoding: "async" }),
+      h("img", { src: photoUrl(match.photo_id), alt: "", loading: "lazy", decoding: "async",
+        onError: state.run.device ? (event) => { event.target.hidden = true; } : null }),
       h("div", { class: "match-body" },
         h("div", { class: "row between" }, h("strong", {}, match.name), h("span", { class: "score" }, score(match.score))),
         h("div", { class: "bar" }, h("span", { style: { width: `${Math.max(0, match.score) * 100}%`, background: rank ? "var(--gray)" : "var(--blue)" } }), h("i", { class: "bar-threshold" })),
-        h("span", { class: "caption" }, frameScores.has(match.cow_id) ? `Cette image seule : ${score(frameScores.get(match.cow_id))}` : "Hors du top 5 pour cette image")),
+        frameScores && h("span", { class: "caption" }, frameScores.has(match.cow_id) ? `Cette image seule : ${score(frameScores.get(match.cow_id))}` : "Hors du top 5 pour cette image")),
     )));
   }
 
@@ -546,8 +605,11 @@ export default function photoView(root, modelParam) {
       set && cow.good_frames ? h("p", { class: "caption" }, `${set} ${set === 1 ? "vue mise" : "vues mises"} de côté (vache coupée par le bord, trop petite ou mal détectée) : la décision repose sur ${cow.good_frames} ${cow.good_frames === 1 ? "bonne vue" : "bonnes vues"}.`) : null,
       set && !cow.good_frames ? h("p", { class: "caption" }, "Aucune bonne vue de cette vache (coupée par le bord, trop petite ou mal détectée) : la décision repose sur des vues médiocres, à confirmer.") : null,
       visible ? null : h("p", { class: "caption" }, "Cette vache n'apparaît pas sur l'image affichée : sa dernière décision connue est conservée."),
-      frame.duplicates.length ? h("p", { class: "caption" }, "Cette image exacte est déjà dans le troupeau : cette photo a été exclue de la comparaison.") : null,
-      run.saved.has(cow.track) ? savedCard(cow) : enrollForm(cow, accepted ? best : null),
+      frame.duplicates?.length ? h("p", { class: "caption" }, "Cette image exacte est déjà dans le troupeau : cette photo a été exclue de la comparaison.") : null,
+      run.device ? h("p", { class: "caption" }, store.offline
+        ? "L’ajout au troupeau et l’analyse détaillée nécessitent le serveur."
+        : "Pour ajouter cette photo au troupeau ou voir l’analyse détaillée, choisissez « Serveur ».")
+        : run.saved.has(cow.track) ? savedCard(cow) : enrollForm(cow, accepted ? best : null),
     );
   }
 
@@ -646,9 +708,10 @@ export default function photoView(root, modelParam) {
     .finally(() => initial.remove());
   return {
     pause,
-    async capture(file, modelId) {
+    async capture(file, modelId, compute) {
       if (!await ready || !root.isConnected) return;
       if (!store.models.some((item) => item.id === modelId)) throw new Error("Le modèle utilisé en direct n’est plus disponible.");
+      state.compute = compute;
       choose(modelId);
       return start(file);
     },

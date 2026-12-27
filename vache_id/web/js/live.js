@@ -1,7 +1,7 @@
 import {
   DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, busy, button, cowColor, date, decide, empty, h, ndjson, photoUrl,
   progress, put, refresh, score, segmented, store, tip, toast, waiting } from "./core.js";
-import { keepGallery, keptGallery, prepare, release } from "./ondevice.js";
+import { COMPUTE_KEY, DEVICE_LABEL, HERE, openLocal, preferredCompute, release } from "./ondevice.js";
 
 // Frames are shrunk before upload: plenty for the detector, light on Wi-Fi.
 const MAX_SIDE = 720;
@@ -16,8 +16,6 @@ const LISTED = 12;
 // and "keep filming" until a cow not yet named has this many good views.
 const MISSED_FRAMES = 3;
 const STEADY_FRAMES = 5;
-const COMPUTE_KEY = "vache-id-live-compute";
-const HERE = TOUCH ? "le téléphone" : "cet appareil";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -39,7 +37,7 @@ export default function liveView(root, modelParam, onCapture) {
     // When the herd comes from the phone itself (server off): when it was kept.
     kept: null,
     // Where frames are analyzed: "device" (this phone, see ondevice.js) or "server". WebGPU makes the phone fast.
-    compute: localStorage.getItem(COMPUTE_KEY) ?? (navigator.gpu ? "device" : "server"), local: null,
+    compute: preferredCompute(), local: null,
   };
   const video = h("video", { playsInline: true, muted: true, autoplay: true, onLoadeddata: () => renderControls() });
   video.setAttribute("playsinline", "");
@@ -92,7 +90,7 @@ export default function liveView(root, modelParam, onCapture) {
           tip(`Sur ${HERE} : la détection, les embeddings, le suivi et la reconnaissance tournent ici même (la détection sur le CPU, les embeddings sur WebGPU si disponible), sans rien envoyer pendant le direct. `,
             "Le serveur ne fournit que le modèle et les embeddings du troupeau ; le modèle (environ 40 à 90 Mo) est téléchargé une seule fois puis gardé en cache. ",
             "Sur le serveur : chaque image est envoyée à l'ordinateur, qui l'analyse. Si le calcul local échoue, le direct bascule tout seul sur le serveur.")),
-        segmented([{ value: "device", label: TOUCH ? "Téléphone" : "Cet appareil" }, { value: "server", label: "Serveur" }],
+        segmented([{ value: "device", label: DEVICE_LABEL }, { value: "server", label: "Serveur" }],
           state.compute, (value) => {
             state.compute = value;
             localStorage.setItem(COMPUTE_KEY, value);
@@ -249,11 +247,10 @@ export default function liveView(root, modelParam, onCapture) {
   }
 
   async function capture() {
-    if (store.offline) throw new Error("La photo ne peut pas être analysée en détail hors ligne.");
     const { generation, modelId } = state;
     const blob = await grab(document.createElement("canvas"), Infinity);
     if (generation === state.generation) {
-      await onCapture(new File([blob], "capture.jpg", { type: blob.type }), modelId);
+      await onCapture(new File([blob], "capture.jpg", { type: blob.type }), modelId, state.local ? "device" : state.compute);
     }
   }
 
@@ -286,53 +283,16 @@ export default function liveView(root, modelParam, onCapture) {
     if (id) fetch(`/api/live/${id}`, { method: "DELETE", keepalive: true }).catch(() => {});
   }
 
-  // Fetch the herd's embeddings from the server (the latest herd is also kept on the phone, see keepGallery).
-  async function fetchGallery(generation) {
-    const form = new FormData();
-    form.append("model_id", state.modelId);
-    let gallery = null;
-    for await (const event of ndjson("/live/gallery", form)) {
-      if (generation !== state.generation) return null;
-      if (event.type === "locating" || event.type === "indexing") {
-        const text = event.type === "locating" ? "Détection sur les photos du troupeau" : "Indexation du troupeau";
-        setBadge(progress(event.done / Math.max(event.total, 1), `${text} · ${event.done} sur ${event.total}`));
-      } else if (event.type === "preparing") {
-        setBadge(waiting(`Préparation du modèle pour ${HERE}…`));
-      } else if (event.type === "gallery") {
-        gallery = event;
-      }
-    }
-    if (!gallery) throw new Error("Le serveur n'a pas envoyé le troupeau.");
-    await keepGallery(state.modelId, gallery);
-    return gallery;
-  }
-
-  // Load the models on the phone (downloaded the first time only) with the herd from the server, or, when the server
-  // is off or out of reach, with the herd kept on the phone the last time.
-  async function openLocal(generation) {
-    setBadge(waiting("Chargement du troupeau…"));
-    let gallery = null;
+  async function openDevice(generation) {
+    const active = () => generation === state.generation;
     state.kept = null;
-    if (!store.offline) {
-      try {
-        gallery = await fetchGallery(generation);
-      } catch (error) {
-        // A TypeError is no answer at all: the server is off or the network is gone.
-        if (!(error instanceof TypeError)) throw error;
-      }
-      if (generation !== state.generation) return false;
-    }
-    if (!gallery) {
-      gallery = await keptGallery(state.modelId);
-      if (generation !== state.generation) return false;
-      if (!gallery) throw new Error(`Aucun troupeau enregistré sur ${HERE} pour ce modèle : lancez une fois le mode En direct avec le serveur allumé.`);
-      state.kept = gallery.kept_at;
-    }
-    const local = await prepare(gallery, (label, fraction) => {
-      if (generation === state.generation) setBadge(fraction == null ? waiting(`${label}…`) : progress(fraction, label));
-    });
-    if (generation !== state.generation) return false;
+    const loaded = await openLocal(state.modelId, (label, fraction) => {
+      if (active()) setBadge(fraction == null ? waiting(`${label}…`) : progress(fraction, label));
+    }, { active });
+    if (!loaded || !active()) return false;
+    const { local, kept } = loaded;
     state.local = local;
+    state.kept = kept;
     state.gallery = { photos: local.photos };
     setBadge(waiting("Analyse des premières images…"));
     renderList();
@@ -345,7 +305,7 @@ export default function liveView(root, modelParam, onCapture) {
     state.local = null;
     if (state.compute === "device" || store.offline) {
       try {
-        return await openLocal(generation);
+        return await openDevice(generation);
       } catch (error) {
         if (generation !== state.generation) return false;
         if (store.offline) throw error;

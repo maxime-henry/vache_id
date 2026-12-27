@@ -2,6 +2,8 @@
 from dataclasses import dataclass, field
 from io import BytesIO
 
+import cv2
+import numpy as np
 from PIL import Image
 
 # Good views a never-seen cow needs before it joins the herd (a single photo has only one).
@@ -11,6 +13,34 @@ MAX_VIEWS = 6
 # Same rule as web/js/core.js (FALLBACK_THRESHOLD, DEFAULT_MARGIN, decide): keep them in sync.
 FALLBACK_THRESHOLD = 0.6
 MARGIN = 0.05
+# A view joins the herd only if its coat can be learned from it. Measured on barn census crops: the smallest 5% were
+# under 96 px; black frames have a 90th grey percentile under 60 (a black cow still has bright patches); blurred
+# ones a Laplacian variance under 30 at the model's 224 px.
+MIN_VIEW_SIDE = 96
+MIN_BRIGHTNESS = 60
+MIN_SHARPNESS = 30
+VIEW_SIZE = 224
+# Share of a view covered by another cow's box: behind a feed barrier, the neighbour would be learned too.
+CROWDED = 0.5
+
+
+def view_flaw(crop: Image.Image, box: tuple[int, ...], boxes: list[tuple[int, ...]]) -> str | None:
+    """Why a cow's view (`crop`, cut at `box` among all the frame's `boxes`) should not join the herd, or None."""
+    if min(crop.size) < MIN_VIEW_SIDE:
+        return "trop peu de pixels"
+    area = (box[2] - box[0]) * (box[3] - box[1])
+    for other in boxes:
+        if other != box and area > 0:
+            width = max(0, min(box[2], other[2]) - max(box[0], other[0]))
+            height = max(0, min(box[3], other[3]) - max(box[1], other[1]))
+            if width * height >= CROWDED * area:
+                return "plusieurs vaches"
+    grey = cv2.resize(np.asarray(crop.convert("L")), (VIEW_SIZE, VIEW_SIZE), interpolation=cv2.INTER_AREA)
+    if np.percentile(grey, 90) < MIN_BRIGHTNESS:
+        return "trop sombre"
+    if cv2.Laplacian(grey, cv2.CV_32F).var() < MIN_SHARPNESS:
+        return "floue"
+    return None
 
 
 def decide(matches: list[dict], threshold: float, margin: float | None = None) -> str:

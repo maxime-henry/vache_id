@@ -8,6 +8,12 @@ TRACK_IOU = 0.3
 MAX_GAP = 2
 # An overlapping box still starts a new cow when it looks this much less alike than a confident match.
 SPLIT_MARGIN = 0.3
+# Seen again in the very next frame, a cow looks about as much like her previous view as she usually does from one
+# frame to the next. A view this much less alike than the track's usual step is another cow that took her place,
+# as when the camera pans along the feed barrier and the box (often the whole frame) stays put.
+JUMP = 0.05
+# Steps a track needs before its usual step is known.
+STEADY_STEPS = 2
 
 
 @dataclass(eq=False)
@@ -17,10 +23,18 @@ class Track:
     last_seen: int
     vectors: list[np.ndarray] = field(default_factory=list)
     good: list[bool] = field(default_factory=list)
+    # Similarity of each view to the one just before it, when seen in consecutive frames.
+    steps: list[float] = field(default_factory=list)
 
     @property
     def good_frames(self) -> int:
         return sum(self.good)
+
+    def jumps(self, vector: np.ndarray, frame: int) -> bool:
+        """Whether `vector`, seen at `frame`, breaks with this track's usual frame-to-frame similarity."""
+        if frame - self.last_seen != 1 or len(self.steps) < STEADY_STEPS:
+            return False
+        return float(self.vectors[-1] @ vector) < float(np.median(self.steps)) - JUMP
 
     @property
     def embedding(self) -> np.ndarray:
@@ -34,8 +48,9 @@ class Tracker:
     """Follow cows across sampled frames, so each cow's embeddings are averaged on their own.
 
     A detection continues a track when it looks like the same cow, or overlaps the track's last box without
-    looking clearly different; best pairs first. When in doubt a new track starts: splitting one cow in two
-    is harmless, merging two cows corrupts both identities. Tracks unseen for more than `max_gap` frames end.
+    looking clearly different, and does not break with the track's frame-to-frame similarity (see JUMP); best
+    pairs first. When in doubt a new track starts: splitting one cow in two is harmless, merging two cows corrupts
+    both identities. Tracks unseen for more than `max_gap` frames end.
     """
 
     def __init__(self, similarity: float, max_gap: int = MAX_GAP):
@@ -53,7 +68,8 @@ class Tracker:
         for index, (box, vector) in enumerate(zip(boxes, vectors)):
             for track in live:
                 overlap, similarity = iou(box, track.box), float(track.embedding @ vector)
-                if similarity >= self.similarity or (overlap >= TRACK_IOU and similarity >= self.split):
+                if ((similarity >= self.similarity or (overlap >= TRACK_IOU and similarity >= self.split))
+                        and not track.jumps(vector, self.frame)):
                     pairs.append((overlap + similarity, index, track))
         assigned: dict[int, Track] = {}
         for _, index, track in sorted(pairs, key=lambda pair: -pair[0]):
@@ -65,6 +81,8 @@ class Tracker:
             if track is None:
                 track = Track(id=len(self.tracks) + 1, box=box, last_seen=self.frame)
                 self.tracks.append(track)
+            elif self.frame - track.last_seen == 1:
+                track.steps.append(float(track.vectors[-1] @ vector))
             track.box, track.last_seen = box, self.frame
             track.vectors.append(vector)
             track.good.append(good[index])

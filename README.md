@@ -6,9 +6,11 @@ learning terms such as threshold, epoch, learning rate, Rank-1 or mAP stay in En
 Every setting and metric has a **?** badge that explains it on hover (or tap on a phone). You can:
 
 - **Identifier** (identify): use **Photo ou vidéo** to analyze a photo or clip and see the
-  decision, closest herd photos, fingerprint comparison and embedding map for each cow.
+  decision and closest herd photos for each cow. Server analysis also shows the fingerprint
+  comparison and embedding map.
   Or use **En direct** to film with a phone or webcam and see each cow boxed and named
-  continuously. **Prendre une photo** freezes a frame and opens its detailed analysis.
+  continuously. **Prendre une photo** freezes a frame and opens its analysis using the same
+  compute mode as the camera.
 - **Troupeau** (herd): build a library of cows from photos, clips or whole folders. These photos
   are what new captures are matched against, so confirming an identity teaches the
   system immediately, without retraining.
@@ -33,8 +35,7 @@ somewhere other than `data\library`.
 
 The interface adapts to phones: bottom tab bar, larger touch controls, tap on **?** for help, and on the Identifier
 page or a cow's page the picker offers the camera or the photo library (HEIC photos
-arrive as JPEG; videos as MOV). The computer still does all the work, so start it so the
-phone can reach it over the same Wi-Fi:
+arrive as JPEG; videos as MOV). To connect to the computer over the same Wi-Fi:
 
 ```powershell
 uv run vache-id --host 0.0.0.0
@@ -69,8 +70,12 @@ picture. **Calcul** chooses where frames are analyzed:
 Once **Téléphone** has run with the server on, the phone keeps the app, the models and the
 herd it received: when the server is off or out of reach (at the barn, or switched off to
 save money), the app still opens, says so in an orange banner with a **Démarrer le serveur**
-link, and **En direct** recognizes the cows with the herd as it was last received (its date is
-shown next to the frame rate). Herd changes, detailed photo analysis and training still need the server.
+link. Both **En direct** and photos in **Photo ou vidéo** can identify cows using the
+downloaded models and last saved herd, without uploading the photo. When online, choose
+**Calcul des photos → Téléphone** to use those same downloads; for a model that has not
+been downloaded yet, leave the server on for the first analysis. Offline, photos use the
+phone automatically. Video files, fingerprint comparisons, embedding maps, herd changes
+and training still need the server.
 While filming, a line on the picture says what to do when no cow can be recognized well:
 come closer, step back, film the cow whole and from the side, or keep filming a few seconds.
 
@@ -159,7 +164,7 @@ address.
 
 Day to day, just open the app. When the server is off, the phone opens its own copy of the app
 (a service worker keeps it, so open the app once while the server is on) with an orange banner:
-**Identifier → En direct** still recognizes the cows on the phone (see Live camera above), and **Démarrer le
+**Identifier** still recognizes cows from photos or the live camera (see Live camera above), and **Démarrer le
 serveur** opens the start page, which asks for the password the first time; about a minute later
 the app opens by itself. That page calls the **wake page** (its address is `WAKE_URL` in
 `deploy\.env`), which can also be opened directly: when the server is off it asks for the same
@@ -206,6 +211,34 @@ building. Use `sudo journalctl -u vache-id-release` on EC2 to see failures.
 `push-data` and `pull-data` remain explicit herd transfers. Run `wake` separately to update the
 Lambda from the published `wake.zip`. Do not mark unrelated GitHub releases as **Latest** on this
 repository: the updater uses the latest production release's assets.
+
+##### Infrastructure (Terraform)
+
+[deploy/terraform](deploy/terraform) manages the existing EC2 instance (including its root EBS
+volume), security group and rules, wake Lambda and its URL, IAM policy, and log group. It does not
+deploy the app. The existing VPC, subnet, SSH key pair, and DuckDNS account stay external.
+Terraform protects the instance from replacement; it leaves the current instance type to
+normal/boost mode and leaves the Lambda ZIP and environment to `aws.ps1 wake`.
+
+On the Windows machine that owns the deployment, state and private inputs live outside the
+repo in `%LOCALAPPDATA%\VacheID\terraform`. Keep an access-restricted backup of both files;
+state and saved plans can contain the wake password hash. Do not commit, upload, or share them.
+To check for drift from the repo root, use Terraform 1.7 or later and the AWS credentials for
+the existing deployment. On the deployment machine a standalone Terraform executable is
+available in the local state directory's `bin` folder:
+
+```powershell
+$tf = Join-Path $env:LOCALAPPDATA 'VacheID\terraform'
+$terraform = Join-Path $tf 'bin\terraform.exe'
+& $terraform -chdir=deploy\terraform init "-backend-config=path=$tf\terraform.tfstate"
+& $terraform -chdir=deploy\terraform plan "-var-file=$tf\production.tfvars.json"
+```
+
+For first-time adoption, confirm the local inputs identify the existing resources, and apply only
+a reviewed plan with imports and **zero adds, changes, or destroys**. After adoption, keep
+`TERRAFORM_MANAGED=1` in `deploy\.env` to disable the old infrastructure-changing commands
+(`setup`, `dns`, `remove`). `start`, `stop`, `boost`, `deploy`, `wake`, and herd transfers remain
+operator commands. Review Terraform plans separately from app releases.
 
 The app asks for a password whenever `VACHE_ID_PASSWORD` is set; without it (the default)
 it opens directly as before.

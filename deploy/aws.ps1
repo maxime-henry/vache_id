@@ -95,6 +95,10 @@ function Set-Setting([string]$Name, [string]$Value) {
 $Settings = Read-Settings
 $Region = $Settings.AWS_REGION
 $Url = "https://$($Settings.VACHE_ID_DOMAIN)"
+$TerraformManaged = $Settings.TERRAFORM_MANAGED -eq '1'
+if ($TerraformManaged -and $Command -in 'setup', 'dns', 'remove') {
+    throw "This server is managed by Terraform. Do not use '$Command' to change the infrastructure."
+}
 
 function Invoke-Aws {
     $output = & aws @args --region $Region --output text
@@ -372,33 +376,35 @@ function Publish-Wake {
     Assert-BoostType
     $instance = Get-Instance
     if (-not $Settings.VACHE_ID_DOMAIN) { throw 'No address yet. Run: .\deploy\aws.ps1 setup' }
-    $account = Invoke-Aws sts get-caller-identity --query Account
     $function = "$Name-wake"
     $temp = Join-Path $env:TEMP 'vache-id-wake'
     New-Item -ItemType Directory -Force $temp | Out-Null
     try {
         $zip = "$temp\wake.zip"
         Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri "$ReleaseUrl/wake.zip" -OutFile $zip -ErrorAction Stop
-        $trust = '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
-        $server = "arn:aws:ec2:${Region}:${account}:instance/$($instance.Id)"
-        $policy = '{"Version":"2012-10-17","Statement":[' +
-            "{`"Effect`":`"Allow`",`"Action`":[`"ec2:StartInstances`",`"ec2:StopInstances`",`"ec2:ModifyInstanceAttribute`"],`"Resource`":`"$server`"}," +
-            '{"Effect":"Allow","Action":"ec2:DescribeInstances","Resource":"*"},' +
-            "{`"Effect`":`"Allow`",`"Action`":[`"logs:CreateLogStream`",`"logs:PutLogEvents`"],`"Resource`":`"arn:aws:logs:${Region}:${account}:log-group:/aws/lambda/${function}:*`"}]}"
-        [IO.File]::WriteAllText("$temp\trust.json", $trust)
-        [IO.File]::WriteAllText("$temp\policy.json", $policy)
-        $role = & aws iam get-role --role-name $function --query Role.Arn --output text 2>$null
-        if ($LASTEXITCODE) {
-            $role = Invoke-Aws iam create-role --role-name $function --assume-role-policy-document "file://$temp\trust.json" --query Role.Arn
-            $fresh = $true
-        }
-        Invoke-Aws iam put-role-policy --role-name $function --policy-name $function --policy-document "file://$temp\policy.json" | Out-Null
+        if (-not $TerraformManaged) {
+            $account = Invoke-Aws sts get-caller-identity --query Account
+            $trust = '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+            $server = "arn:aws:ec2:${Region}:${account}:instance/$($instance.Id)"
+            $policy = '{"Version":"2012-10-17","Statement":[' +
+                "{`"Effect`":`"Allow`",`"Action`":[`"ec2:StartInstances`",`"ec2:StopInstances`",`"ec2:ModifyInstanceAttribute`"],`"Resource`":`"$server`"}," +
+                '{"Effect":"Allow","Action":"ec2:DescribeInstances","Resource":"*"},' +
+                "{`"Effect`":`"Allow`",`"Action`":[`"logs:CreateLogStream`",`"logs:PutLogEvents`"],`"Resource`":`"arn:aws:logs:${Region}:${account}:log-group:/aws/lambda/${function}:*`"}]}"
+            [IO.File]::WriteAllText("$temp\trust.json", $trust)
+            [IO.File]::WriteAllText("$temp\policy.json", $policy)
+            $role = & aws iam get-role --role-name $function --query Role.Arn --output text 2>$null
+            if ($LASTEXITCODE) {
+                $role = Invoke-Aws iam create-role --role-name $function --assume-role-policy-document "file://$temp\trust.json" --query Role.Arn
+                $fresh = $true
+            }
+            Invoke-Aws iam put-role-policy --role-name $function --policy-name $function --policy-document "file://$temp\policy.json" | Out-Null
 
-        $log = "/aws/lambda/$function"
-        if (-not (Invoke-Aws logs describe-log-groups --log-group-name-prefix $log --query 'logGroups[0].logGroupName')) {
-            Invoke-Aws logs create-log-group --log-group-name $log | Out-Null
+            $log = "/aws/lambda/$function"
+            if (-not (Invoke-Aws logs describe-log-groups --log-group-name-prefix $log --query 'logGroups[0].logGroupName')) {
+                Invoke-Aws logs create-log-group --log-group-name $log | Out-Null
+            }
+            Invoke-Aws logs put-retention-policy --log-group-name $log --retention-in-days 7 | Out-Null
         }
-        Invoke-Aws logs put-retention-policy --log-group-name $log --retention-in-days 7 | Out-Null
 
         $hash = -join ([Security.Cryptography.SHA256]::Create().ComputeHash(
                 [Text.Encoding]::UTF8.GetBytes($Settings.VACHE_ID_PASSWORD)) | ForEach-Object { $_.ToString('x2') })
@@ -408,6 +414,7 @@ function Publish-Wake {
         $timeout = 300
         & aws lambda get-function --function-name $function --region $Region --output text --query Configuration.FunctionName 2>$null | Out-Null
         if ($LASTEXITCODE) {
+            if ($TerraformManaged) { throw 'Cannot read the Terraform-managed wake function.' }
             if ($fresh) { Start-Sleep 10 }  # A new IAM role takes a few seconds to be usable by Lambda.
             Invoke-Aws lambda create-function --function-name $function --runtime python3.13 --architectures arm64 `
                 --handler lambda_function.handler --role $role --zip-file "fileb://$zip" --timeout $timeout --memory-size 128 `
@@ -415,7 +422,8 @@ function Publish-Wake {
             Invoke-Aws lambda wait function-active-v2 --function-name $function | Out-Null
         } else {
             # Settings first: the current code ignores the new ones, which the new code needs.
-            Invoke-Aws lambda update-function-configuration --function-name $function --timeout $timeout `
+            $timeoutArg = if ($TerraformManaged) { @() } else { @('--timeout', $timeout) }
+            Invoke-Aws lambda update-function-configuration --function-name $function @timeoutArg `
                 --environment $environment | Out-Null
             Invoke-Aws lambda wait function-updated-v2 --function-name $function | Out-Null
             Invoke-Aws lambda update-function-code --function-name $function --zip-file "fileb://$zip" | Out-Null
@@ -424,6 +432,7 @@ function Publish-Wake {
 
         $wake = & aws lambda get-function-url-config --function-name $function --region $Region --query FunctionUrl --output text 2>$null
         if ($LASTEXITCODE) {
+            if ($TerraformManaged) { throw 'Cannot read the Terraform-managed wake function URL.' }
             $wake = Invoke-Aws lambda create-function-url-config --function-name $function --auth-type NONE --query FunctionUrl
             Invoke-Aws lambda add-permission --function-name $function --statement-id public-url --principal '*' `
                 --action lambda:InvokeFunctionUrl --function-url-auth-type NONE | Out-Null

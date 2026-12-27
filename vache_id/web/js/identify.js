@@ -28,10 +28,10 @@ export default function identifyView(root, modelParam, initialMode = "photo") {
     }
     if (next === "live") {
       analysis?.pause();
-      stopLive = liveView(live, modelParam, (file, modelId) => {
+      stopLive = liveView(live, modelParam, (file, modelId, compute) => {
         show("photo");
         photoButton.focus();
-        return analysis.capture(file, modelId);
+        return analysis.capture(file, modelId, compute);
       });
     } else {
       stopLive?.();
