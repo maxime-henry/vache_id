@@ -1225,8 +1225,9 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                     ondevice.detector()
                     finder = {"url": f"/api/ondevice/detector?v={FORMAT}", "animals": animal_labels(),
                               **{name.lower(): getattr(cow_detection, name) for name in (
-                                  "MIN_SCORE", "OVERLAP_IOU", "CONTAINED", "MIN_AREA", "MARGIN", "MAX_COWS",
-                                  "GOOD_SCORE", "GOOD_AREA", "EDGE", "CUT_AREA")}}
+                                  "MIN_SCORE", "OVERLAP_IOU", "CONTAINED", "GROUP_HEIGHT", "GROUP_SPAN",
+                                  "MIN_AREA", "MARGIN", "MAX_COWS",
+                                  "GOOD_SCORE", "GOOD_AREA", "EDGE", "CUT_AREA", "SLIVER")}}
                 yield _line({
                     "type": "gallery",
                     "runtime": f"/api/ondevice/runtime/{RUNTIME_VERSION}/{RUNTIME_FILES[0]}",

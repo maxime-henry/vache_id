@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from vache_id import benchmark, census, eartags, evaluation, server
-from vache_id.detection import Detection, is_cut, weakness
+from vache_id.detection import Detection, is_cut, select, weakness
 from vache_id.engine import Engine
 from vache_id.evaluation import group_of, herd_report, retrieval_report, suggest_threshold
 from vache_id.library import SCHEMA, Library
@@ -903,6 +903,22 @@ class TrackingTests(unittest.TestCase):
         self.assertFalse(is_cut((100, 0, 500, 700), 600, 1000))
         self.assertEqual(weakness(Detection((0, 600, 200, 1000), 0.9, cut=True), 600, 1000), "coupée par le bord")
         self.assertIsNone(weakness(Detection((100, 0, 500, 700), 0.9), 600, 1000))
+        # A neighbour's strip along a side edge, not a whole head between the bars.
+        self.assertTrue(is_cut((0, 200, 150, 900), 600, 1000))
+        self.assertFalse(is_cut((0, 200, 300, 900), 600, 1000))
+
+    def test_a_box_around_two_cows_side_by_side_gives_way_to_them(self):
+        group, left, right = (0, 100, 600, 900), (10, 150, 290, 880), (310, 120, 590, 890)
+        boxes = np.array([group, left, right], dtype=np.float32)
+        found = select(boxes, np.array([0.95, 0.9, 0.8], dtype=np.float32), 1000, 1000)
+        self.assertEqual(len(found), 2)
+        self.assertTrue(all(item.box[2] - item.box[0] < 400 for item in found))
+        # A head inside her body is no second cow: the body stays, alone.
+        head = (200, 500, 400, 880)
+        boxes = np.array([group, head], dtype=np.float32)
+        found = select(boxes, np.array([0.95, 0.9], dtype=np.float32), 1000, 1000)
+        self.assertEqual(len(found), 1)
+        self.assertGreater(found[0].box[2] - found[0].box[0], 600)
 
     def test_a_cow_is_only_named_from_a_side_of_her_the_herd_has_seen(self):
         tracker = Tracker()

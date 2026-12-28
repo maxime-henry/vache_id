@@ -18,6 +18,11 @@ ANIMALS = {"bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "z
 MIN_SCORE = 0.4
 OVERLAP_IOU = 0.5
 CONTAINED = 0.7
+# Cows side by side at a headlock also draw a box around the pair, which then hides each cow as "contained". A box
+# is such a group when it holds two distinct boxes, each at least GROUP_HEIGHT as tall as it, that together span
+# GROUP_SPAN of its width: a head inside a body is shorter and does not span it. The group goes, the cows stay.
+GROUP_HEIGHT = 0.6
+GROUP_SPAN = 0.8
 MIN_AREA = 0.02
 MARGIN = 0.08
 MAX_COWS = 10
@@ -26,6 +31,9 @@ GOOD_SCORE = 0.6
 GOOD_AREA = 0.05
 EDGE = 0.01
 CUT_AREA = 0.4
+# Panning along a headlock, the neighbours at the frame's side show as tall strips (a third as wide as tall at most)
+# that became "unknown cows"; a whole head between the bars is about half as wide as tall.
+SLIVER = 0.35
 # On the phone, the same detector scores 100 region proposals instead of 1000: a fifth less work, same cows.
 PHONE_PROPOSALS = 100
 # The server scores 300: on the herd and the barn videos it then finds 97% and 100% of the cows found with 1000,
@@ -64,12 +72,15 @@ class Detection:
 
 
 def is_cut(box: tuple[float, ...], width: int, height: int) -> bool:
-    """A cow pushed into a corner: its box touches two adjacent image edges and covers little of the frame."""
+    """A cow pushed into a corner (her box touches two adjacent image edges and covers little of the frame), or a
+    sliver of her along one edge (see SLIVER)."""
     x1, y1, x2, y2 = box
     left, right = x1 <= EDGE * width, x2 >= (1 - EDGE) * width
     top, bottom = y1 <= EDGE * height, y2 >= (1 - EDGE) * height
     corner = (left or right) and (top or bottom)
-    return corner and (x2 - x1) * (y2 - y1) < CUT_AREA * width * height
+    if corner and (x2 - x1) * (y2 - y1) < CUT_AREA * width * height:
+        return True
+    return ((left or right) and x2 - x1 < SLIVER * (y2 - y1)) or ((top or bottom) and y2 - y1 < SLIVER * (x2 - x1))
 
 
 def weakness(detection: "Detection | None", width: int, height: int) -> str | None:
@@ -98,20 +109,37 @@ def iou(a: tuple[int, ...], b: tuple[int, ...]) -> float:
     return overlap / union if union > 0 else 0.0
 
 
+def _overlap(a: np.ndarray, b: np.ndarray) -> float:
+    return max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+
+
+def is_group(index: int, others: list[int], boxes: np.ndarray, areas: np.ndarray) -> bool:
+    """Whether box `index` only wraps two cows standing side by side among the `others` (see GROUP_HEIGHT)."""
+    x1, y1, x2, y2 = boxes[index]
+    inside = [k for k in others if k != index and areas[k] < areas[index]
+              and _overlap(boxes[index], boxes[k]) >= CONTAINED * areas[k]
+              and boxes[k, 3] - boxes[k, 1] >= GROUP_HEIGHT * (y2 - y1)]
+    for a in inside:
+        for b in inside:
+            if a < b and _overlap(boxes[a], boxes[b]) < 0.3 * min(areas[a], areas[b]):
+                span = min(x2, max(boxes[a, 2], boxes[b, 2])) - max(x1, min(boxes[a, 0], boxes[b, 0]))
+                if span >= GROUP_SPAN * (x2 - x1):
+                    return True
+    return False
+
+
 def select(boxes: np.ndarray, scores: np.ndarray, width: int, height: int) -> list[Detection]:
-    """Keep one box per animal: drop overlapping duplicates, parts (head inside body) and specks."""
+    """Keep one box per animal: drop overlapping duplicates, groups of cows, parts (head inside body) and specks."""
     areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
     keep = (scores >= MIN_SCORE) & (areas >= MIN_AREA * width * height)
     boxes, scores, areas = boxes[keep], scores[keep], areas[keep]
     if not len(boxes):
         return []
-    survivors = nms(torch.from_numpy(boxes), torch.from_numpy(scores), OVERLAP_IOU).numpy()
+    survivors = list(nms(torch.from_numpy(boxes), torch.from_numpy(scores), OVERLAP_IOU).numpy())
+    survivors = [i for i in survivors if not is_group(i, survivors, boxes, areas)]
     kept: list[int] = []
     for index in sorted(survivors, key=lambda i: -areas[i]):
-        x1, y1, x2, y2 = boxes[index]
-        inside = any(
-            max(0.0, min(x2, boxes[k, 2]) - max(x1, boxes[k, 0])) * max(0.0, min(y2, boxes[k, 3]) - max(y1, boxes[k, 1]))
-            >= CONTAINED * areas[index] for k in kept)
+        inside = any(_overlap(boxes[index], boxes[k]) >= CONTAINED * areas[index] for k in kept)
         if not inside:
             kept.append(index)
     kept = sorted(kept, key=lambda i: -scores[i])[:MAX_COWS]

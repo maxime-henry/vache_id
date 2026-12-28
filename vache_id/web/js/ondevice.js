@@ -169,18 +169,34 @@ function iou(a, b) {
 function isCut([x1, y1, x2, y2], width, height, rules) {
   const left = x1 <= rules.edge * width, right = x2 >= (1 - rules.edge) * width;
   const top = y1 <= rules.edge * height, bottom = y2 >= (1 - rules.edge) * height;
-  return (left || right) && (top || bottom) && (x2 - x1) * (y2 - y1) < rules.cut_area * width * height;
+  if ((left || right) && (top || bottom) && (x2 - x1) * (y2 - y1) < rules.cut_area * width * height) return true;
+  return ((left || right) && x2 - x1 < rules.sliver * (y2 - y1)) || ((top || bottom) && y2 - y1 < rules.sliver * (x2 - x1));
 }
 
-// One box per animal: drop overlapping duplicates, parts (head inside body) and specks; then add a margin.
+// A box only wrapping two cows standing side by side (detection.is_group).
+function isGroup(item, others, rules) {
+  const [x1, y1, x2, y2] = item.box;
+  const inside = others.filter((other) => other !== item && area(other.box) < area(item.box)
+    && overlap(item.box, other.box) >= rules.contained * area(other.box)
+    && other.box[3] - other.box[1] >= rules.group_height * (y2 - y1));
+  return inside.some((a, i) => inside.slice(i + 1).some((b) => {
+    if (overlap(a.box, b.box) >= 0.3 * Math.min(area(a.box), area(b.box))) return false;
+    const span = Math.min(x2, Math.max(a.box[2], b.box[2])) - Math.max(x1, Math.min(a.box[0], b.box[0]));
+    return span >= rules.group_span * (x2 - x1);
+  }));
+}
+
+// One box per animal: drop overlapping duplicates, groups of cows, parts (head inside body) and specks; then add a
+// margin.
 function select(found, width, height, rules) {
   const candidates = found
     .filter((item) => item.score >= rules.min_score && area(item.box) >= rules.min_area * width * height)
     .sort((a, b) => b.score - a.score);
-  const survivors = [];
+  const nmsSurvivors = [];
   for (const item of candidates) {
-    if (survivors.every((other) => iou(other.box, item.box) <= rules.overlap_iou)) survivors.push(item);
+    if (nmsSurvivors.every((other) => iou(other.box, item.box) <= rules.overlap_iou)) nmsSurvivors.push(item);
   }
+  const survivors = nmsSurvivors.filter((item) => !isGroup(item, nmsSurvivors, rules));
   const kept = [];
   for (const item of [...survivors].sort((a, b) => area(b.box) - area(a.box))) {
     if (!kept.some((other) => overlap(item.box, other.box) >= rules.contained * area(item.box))) kept.push(item);
