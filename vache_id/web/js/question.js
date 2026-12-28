@@ -1,6 +1,7 @@
 // Asking which herd cow a cow is, instead of guessing: the closest cows with a photo of each (those her ear tag
 // points to first), her tag number typed in, a new cow, or skipping. Used by Identifier and by the census queue.
-import { busy, button, cowLabel, cowNumberInput, h, photoUrl, put, revealWhen, score, store } from "./core.js";
+import { api, busy, button, cowLabel, cowNumberInput, h, photoUrl, put, revealWhen, score, store } from "./core.js";
+import { openPhoto } from "./lightbox.js";
 
 const MOST = 4;
 
@@ -49,7 +50,17 @@ export function cowQuestion({ matches = [], tags = null, answer, skip, title = "
       : h("span", { class: "candidate-thumb" }),
     h("span", { class: "candidate-name" }, item.label),
     h("span", { class: "candidate-detail" }, item.tag ?? (item.score != null ? `Ressemblance ${score(item.score)}` : "")));
-    return tile;
+    if (!item.photo) return tile;
+    // Her photos full size, to compare with the cow in question before answering.
+    const enlarge = async () => {
+      const photos = await api(`/cows/${item.cow_id}/photos`).catch(() => []);
+      const ids = [item.photo, ...photos.filter((photo) => !photo.set_aside && !photo.redundant)
+        .map((photo) => photo.id).filter((id) => id !== item.photo)];
+      openPhoto(ids.map((id) => ({ id, caption: item.label })), 0);
+    };
+    return h("div", { class: "candidate-tile" }, tile,
+      h("button", { type: "button", class: "zoom-button", "aria-label": `Agrandir la photo de ${item.label}`,
+        title: "Agrandir", onClick: enlarge }, "⤢"));
   });
   const fresh = button("Nouvelle vache sans numéro", () => choose(fresh, {}), "secondary small");
   put(root,

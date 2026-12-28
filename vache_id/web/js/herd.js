@@ -360,7 +360,7 @@ function listView(root) {
       h("div", { class: "card-head" },
         h("h2", {}, "À identifier ", h("span", { class: "count" }, pending.length),
           tip("Les vaches qu'un recensement n'a pas pu nommer avec certitude : inconnues du troupeau, trop proches de deux vaches, jamais vues sous cet angle, ou dont deux boucles différentes ont été lues. Leurs meilleures vues attendent ici.",
-            h("br"), h("br"), "Touchez une vue pour l'écarter (une autre vache prise par erreur), puis dites qui c'est : les vues gardées rejoignent sa fiche et la rendent plus facile à reconnaître.")),
+            h("br"), h("br"), "Touchez une vue pour l'écarter (une autre vache prise par erreur), ⤢ pour l'agrandir, puis dites qui c'est : les vues gardées rejoignent sa fiche et la rendent plus facile à reconnaître.")),
         pending.length > 1 ? h("button", { type: "button", class: "button secondary small danger", onClick: dismissAll }, "Tout ignorer") : null),
       h("div", { class: "queue-items" }, pending.map(queueItem)));
   }
@@ -381,7 +381,11 @@ function listView(root) {
   function queueItem(item) {
     const off = leftOut.get(item.id) ?? new Set();
     leftOut.set(item.id, off);
-    const views = item.views.map((view) => {
+    const enlarge = (index) => openPhoto(item.views.map((view, at) => ({
+      url: `/api/pending/views/${view.id}/image`,
+      caption: `Vue ${at + 1} sur ${item.views.length}${off.has(view.id) ? " · écartée" : ""}`,
+    })), index);
+    const views = item.views.map((view, index) => {
       const tile = h("button", {
         type: "button", class: `queue-view${off.has(view.id) ? " off" : ""}`, "aria-pressed": String(!off.has(view.id)),
         title: "Écarter cette vue, ou la garder",
@@ -392,7 +396,9 @@ function listView(root) {
           tile.setAttribute("aria-pressed", String(!off.has(view.id)));
         },
       }, h("img", { src: `/api/pending/views/${view.id}/image?thumbnail=true`, alt: "", loading: "lazy", decoding: "async" }));
-      return tile;
+      return h("div", { class: "queue-tile" }, tile,
+        h("button", { type: "button", class: "zoom-button", "aria-label": "Agrandir la vue", title: "Agrandir",
+          onClick: () => enlarge(index) }, "⤢"));
     });
     return h("article", { class: "queue-item" },
       h("div", { class: "queue-views" }, views),

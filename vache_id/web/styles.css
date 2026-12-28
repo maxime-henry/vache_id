@@ -551,6 +551,15 @@ button.udder-quarter { cursor: pointer; }
 .queue-items { display: grid; gap: 14px; }
 .queue-item { display: grid; gap: 12px; padding: 16px; border: 1px solid var(--edge); border-radius: 16px; background: var(--raised); }
 .queue-views { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: thin; }
+.queue-tile, .candidate-tile { position: relative; flex: none; min-width: 0; }
+.candidate-tile > .candidate { width: 100%; height: 100%; }
+.zoom-button {
+  position: absolute; top: 4px; right: 4px; display: grid; place-items: center; width: 32px; height: 32px; padding: 0;
+  border: 0; border-radius: 999px; color: #fff; background: rgba(0, 0, 0, 0.55); cursor: zoom-in;
+  font: inherit; font-size: 17px; line-height: 1; -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+}
+.zoom-button:hover { background: rgba(0, 0, 0, 0.75); }
+.candidate-tile .zoom-button { top: 10px; right: 10px; }
 .queue-view { position: relative; flex: none; padding: 0; border: 0; border-radius: 12px; background: none; cursor: pointer; }
 .queue-view img { width: 84px; height: 84px; border-radius: 12px; object-fit: cover; background: var(--inset); transition: opacity 0.15s, filter 0.15s; }
 .queue-view.off img { opacity: 0.3; filter: grayscale(1); }
@@ -632,7 +641,12 @@ button.udder-quarter { cursor: pointer; }
   margin: 0; min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) auto; justify-items: center; align-items: center;
   gap: 8px; padding: 0 12px calc(env(safe-area-inset-bottom) + 14px);
 }
-.lightbox-image { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 12px; }
+.lightbox-image {
+  max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 12px; touch-action: none; cursor: zoom-in;
+  user-select: none; -webkit-user-drag: none; transform-origin: center; will-change: transform;
+}
+.lightbox.zoomed .lightbox-image { cursor: grab; position: relative; z-index: 1; }
+.lightbox.zoomed :is(.lightbox-caption, .lightbox-nav) { visibility: hidden; }
 .lightbox-caption { font-size: 14px; color: rgba(255, 255, 255, 0.75); text-align: center; }
 .lightbox :is(.lightbox-close, .lightbox-nav) {
   display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 1px solid rgba(255, 255, 255, 0.25);
