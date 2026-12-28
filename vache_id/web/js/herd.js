@@ -3,6 +3,7 @@ import {
   keepAwake, localTools, ndjson, numberCow, photoUrl,
   progress, refresh, reveal, revealWhen, score, store, tip, toast, put, waiting } from "./core.js";
 import { activeMilkExclusions, cowProfileEditor, profileDate } from "./cow-profile.js";
+import { openPhoto } from "./lightbox.js";
 import { cowQuestion } from "./question.js";
 
 const UPLOAD_CHUNK = 8;
@@ -904,7 +905,11 @@ function cowView(root, cowId) {
       const aside = photo.set_aside;
       const keep = aside ? button("Garder", () => keepPhoto(photo, keep), "secondary small") : null;
       const tile = h("figure", { class: aside ? "photo set-aside" : suspect ? "photo suspect" : "photo" },
-        h("a", { href: photoUrl(photo.id, false), target: "_blank", rel: "noopener", title: photo.source },
+        h("a", { href: photoUrl(photo.id, false), title: photo.source, onClick: (event) => {
+          if (event.ctrlKey || event.metaKey || event.shiftKey || event.button !== 0) return;
+          event.preventDefault();
+          openPhoto(photos.map((item) => ({ id: item.id, source: item.source, caption: photoCaption(item) })), photos.indexOf(photo));
+        } },
           h("img", { src: photoUrl(photo.id), alt: photo.source, loading: "lazy", decoding: "async" })),
         h("figcaption", suspect ? {
           title: `Détonne parmi ses photos : ${score(suspect.fit)} de similarité moyenne, contre ${score(suspect.usual)} d'habitude · ${photo.source}`,

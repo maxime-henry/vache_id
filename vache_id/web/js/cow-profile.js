@@ -35,9 +35,20 @@ export function milkStatus(cow, { large = false } = {}) {
 
 function udder(exclusions, onPick) {
   const today = calendarDate();
-  return h("div", { class: "udder", role: "group", "aria-label": "Pis vu de dessus, tête en haut" },
-    h("div", { class: "udder-front", "aria-hidden": "true" }, "↑ Tête"),
-    h("div", { class: "udder-grid" }, TEATS.map(([key, label]) => {
+  // The cow seen from above, head at the top: her left side is on the left of the screen.
+  const head = h("div", { class: "udder-head", "aria-hidden": "true" });
+  head.innerHTML = '<svg viewBox="0 0 120 56"><path class="horn" d="M44 22C36 18 32 10 34 3M76 22C84 18 88 10 86 3"/>'
+    + '<ellipse class="ear" cx="28" cy="26" rx="14" ry="6" transform="rotate(-18 28 26)"/>'
+    + '<ellipse class="ear" cx="92" cy="26" rx="14" ry="6" transform="rotate(18 92 26)"/>'
+    + '<path class="skull" d="M42 18Q60 10 78 18L74 44Q60 54 46 44Z"/>'
+    + '<path class="neck" d="M38 56L46 44Q60 54 74 44L82 56"/></svg><span>Tête · avant</span>';
+  const tail = h("div", { class: "udder-tail", "aria-hidden": "true" });
+  tail.innerHTML = '<span>Arrière · queue</span><svg viewBox="0 0 24 30"><path d="M12 0V20"/><path class="tuft" d="M12 18Q6 24 9 30Q12 26 15 30Q18 24 12 18Z"/></svg>';
+  return h("div", { class: "udder", role: "group", "aria-label": "Pis vu de dessus, tête en haut : la gauche de la vache est à gauche" },
+    head,
+    h("div", { class: "udder-body" },
+      h("span", { class: "udder-side left", "aria-hidden": "true" }, "Gauche"),
+      h("div", { class: "udder-grid" }, TEATS.map(([key, label]) => {
       const end = exclusions[key];
       const active = isActive(end, today);
       return h(onPick ? "button" : "div", {
@@ -48,7 +59,9 @@ function udder(exclusions, onPick) {
       },
       h("strong", {}, key), h("span", {}, label),
       end ? h("span", { class: "udder-status" }, `${active ? "Écarter jusqu’au" : "Terminé le"} ${profileDate(end)}`) : null);
-    })));
+      })),
+      h("span", { class: "udder-side right", "aria-hidden": "true" }, "Droite")),
+    tail);
 }
 
 export function cowProfileEditor(cow, onSave) {
