@@ -198,9 +198,21 @@ function listView(root) {
     renderCows();
   }
 
+  // Phones: slide the bottom tabs away while scrolling down the herd, back on the way up.
+  let lastScroll = window.scrollY;
+  function updateTabs() {
+    if (!root.isConnected) return;
+    const y = Math.max(0, window.scrollY);
+    const delta = y - lastScroll;
+    if (Math.abs(delta) < 8) return;
+    lastScroll = y;
+    nav.classList.toggle("tabs-away", delta > 0 && !dock.hidden);
+  }
+
   // Keep the search mounted while it has focus, even if filtering shortens the page.
   function afterNavBlur() { queueMicrotask(updateDock); }
   window.addEventListener("scroll", updateDock, { passive: true });
+  window.addEventListener("scroll", updateTabs, { passive: true });
   window.addEventListener("resize", updateDock);
   nav.addEventListener("focusout", afterNavBlur);
   dropTarget(root, census);
@@ -682,8 +694,10 @@ function listView(root) {
   return () => {
     unsubscribe();
     window.removeEventListener("scroll", updateDock);
+    window.removeEventListener("scroll", updateTabs);
     window.removeEventListener("resize", updateDock);
     nav.removeEventListener("focusout", afterNavBlur);
+    nav.classList.remove("tabs-away");
     showDock(false);
     dock.remove();
     if (censusView === view) censusView = null;

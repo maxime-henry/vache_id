@@ -20,11 +20,12 @@ export default function photoView(root, modelParam) {
     run: null, timer: null, sorted: false, fingerprint: null };
   const initial = h("div", { class: "card loading-card", role: "status" }, waiting("Chargement des modèles…"));
   const results = h("div", { class: "results" }, initial);
-  // Model, compute, threshold and margin are expert settings: only on the PC running Vache ID. Elsewhere the
-  // default model decides with its own threshold, on the phone when it can.
+  // Model, threshold and margin are expert settings: only on the PC running Vache ID. Elsewhere the default model
+  // decides with its own threshold. Where photos are computed (this phone or the server) is everyone's choice.
+  const computeChoice = h("div", { class: "card compute-choice", hidden: true });
   const settings = h("div", { class: "toolbar" });
   const toolbar = h("details", { class: "card expert", hidden: true },
-    h("summary", {}, "Réglages experts", h("span", { class: "caption" }, " · modèle, calcul, threshold")), settings);
+    h("summary", {}, "Réglages experts", h("span", { class: "caption" }, " · modèle, seuil")), settings);
   const picker = filePicker({ onFiles: ([file]) => start(file) });
   const drop = h("label", { class: "dropzone", hidden: true }, picker,
     h("strong", {}, TOUCH ? "Prendre ou choisir une photo ou une vidéo" : "Déposez une photo ou une vidéo"),
@@ -33,7 +34,7 @@ export default function photoView(root, modelParam) {
       : "ou cliquez pour choisir · chaque vache visible est repérée et reconnue séparément"));
   dropTarget(drop, ([file]) => start(file));
 
-  root.append(drop, toolbar, results);
+  root.append(drop, computeChoice, toolbar, results);
 
   const model = () => store.modelOptions.find((item) => item.id === state.modelId);
   // The threshold and the margin only change the verdicts: they show up with the first capture.
@@ -94,20 +95,25 @@ export default function photoView(root, modelParam) {
       h("label", { class: "field grow" }, h("span", { class: "field-label" }, "Modèle",
         tip("Le réseau qui transforme chaque image en embedding (une liste de 512 nombres). Chaque modèle a son propre threshold et son propre index des photos du troupeau : changer de modèle relance l'analyse.")),
       select),
-      h("div", { class: "field" },
-        h("span", { class: "field-label" }, "Calcul des photos",
-          tip(`Sur ${HERE} : la photo reste ici et le modèle utilise le dernier troupeau enregistré sur l'appareil. `,
-            "Le serveur est nécessaire pour les vidéos, la lecture des boucles et l'analyse détaillée.")),
-        store.offline ? h("span", {}, `${DEVICE_LABEL} · hors ligne`)
-          : segmented([{ value: "device", label: DEVICE_LABEL }, { value: "server", label: "Serveur" }], state.compute, (value) => {
-            if (state.compute === value) return;
-            state.compute = value;
-            localStorage.setItem(COMPUTE_KEY, value);
-            if (state.run && !isVideo(state.run.file)) start(state.run.file);
-          })),
       tuning,
     );
     renderTuning();
+    renderCompute();
+  }
+
+  function renderCompute() {
+    computeChoice.hidden = !store.modelOptions.length;
+    put(computeChoice, h("div", { class: "field" },
+      h("span", { class: "field-label" }, "Calcul des photos",
+        tip(`Sur ${HERE} : la photo reste ici et le modèle utilise le dernier troupeau enregistré sur l'appareil. `,
+          "Le serveur est nécessaire pour les vidéos, la lecture des boucles et l'analyse détaillée.")),
+      store.offline ? h("span", {}, `${DEVICE_LABEL} · hors ligne`)
+        : segmented([{ value: "device", label: DEVICE_LABEL }, { value: "server", label: "Serveur" }], state.compute, (value) => {
+          if (state.compute === value) return;
+          state.compute = value;
+          localStorage.setItem(COMPUTE_KEY, value);
+          if (state.run && !isVideo(state.run.file)) start(state.run.file);
+        })));
   }
 
   function choose(modelId) {
@@ -709,7 +715,7 @@ export default function photoView(root, modelParam) {
   }
   function render() {
     if (!store.modelOptions.length) {
-      toolbar.hidden = drop.hidden = true;
+      toolbar.hidden = drop.hidden = computeChoice.hidden = true;
       put(results, empty("Aucun modèle", localTools() ? "Ajoutez un modèle pré-entraîné pour commencer les tests. Le téléchargement prend environ une minute."
         : "Aucun modèle disponible pour la reconnaissance.",
       localTools() ? h("a", { class: "button primary", href: "#/models" }, "Ajouter un modèle") : null));

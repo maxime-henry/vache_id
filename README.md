@@ -14,7 +14,7 @@ Every setting and metric has a **?** badge that explains it on hover (or tap on 
   one tap confirms it (**Oui, c'est 7960**); otherwise the app asks **Quelle vache est-ce ?** with
   photos of the closest cows, her ear tag when it was read, her number to type, or a new cow.
   Each answer adds her best views to her record, with **Annuler** to take it back. On the PC
-  running Vache ID, **Réglages experts** hold the model, compute and threshold, and the analysis
+  running Vache ID, **Réglages experts** hold the model and threshold, and the analysis
   also shows the closest cows' scores, the fingerprint comparison and the embedding map.
 - **Troupeau** (herd): manage cows by their unique, digits-only ear-tag number, with an optional
   name. **À identifier** lists the cows a census could not name, to answer with one tap. **À
@@ -83,8 +83,8 @@ name, then **Lait OK** in green or **Lait à écarter** in orange with each teat
 **À confirmer** or **Inconnue** means the app is not sure: **Prendre une photo** to say who she
 is. The button at the top right of the picture switches between the back and front cameras.
 Where frames are analyzed is chosen on its own: on the phone when its browser has WebGPU, else
-on the server. On the PC running Vache ID, **Réglages experts** below the picture can force one
-(**Calcul**) and pick another model:
+on the server. **Calcul** below the picture forces one, on the phone as on the PC (the photo page
+has the same choice); on the PC running Vache ID, **Réglages experts** also pick another model:
 
 - **Téléphone** (default when the browser has WebGPU): detection, embeddings, tracking and
   matching all run on the phone with [onnxruntime-web](https://onnxruntime.ai): the

@@ -92,11 +92,32 @@ export default function liveView(root, modelParam, onCapture) {
     return svg;
   }
 
+  function computeField() {
+    return h("div", { class: "field" },
+      h("span", { class: "field-label" }, "Calcul",
+        tip(`Sur ${HERE} : la détection, les embeddings, le suivi et la reconnaissance tournent ici même (la détection sur le CPU, les embeddings sur WebGPU si disponible), sans rien envoyer pendant le direct. `,
+          "Le serveur ne fournit que le modèle et les embeddings du troupeau ; le modèle (environ 40 à 90 Mo) est téléchargé une seule fois puis gardé en cache. ",
+          "Sur le serveur : chaque image est envoyée à l'ordinateur, qui l'analyse. Si le calcul local échoue, le direct bascule tout seul sur le serveur.")),
+      segmented([{ value: "device", label: DEVICE_LABEL }, { value: "server", label: "Serveur" }],
+        state.compute, (value) => {
+          if (state.compute === value) return;
+          state.compute = value;
+          localStorage.setItem(COMPUTE_KEY, value);
+          renderToolbar();
+          if (state.running) reset();
+        }));
+  }
+
   function renderToolbar() {
     const current = model();
-    // Model and compute are expert settings, for the PC running Vache ID; elsewhere the default model runs where it can.
-    toolbar.hidden = !localTools();
-    if (toolbar.hidden) return;
+    // The model is an expert setting, for the PC running Vache ID; where frames are computed is everyone's choice.
+    toolbar.hidden = false;
+    if (!localTools()) {
+      put(toolbar, h("summary", { class: "compute-summary" }, "Calcul",
+        h("span", { class: "caption" }, ` · ${state.compute === "device" ? DEVICE_LABEL : "Serveur"}`)),
+      h("div", { class: "toolbar" }, computeField()));
+      return;
+    }
     const select = h("select", {
       onChange: () => {
         state.modelId = select.value;
@@ -113,17 +134,7 @@ export default function liveView(root, modelParam, onCapture) {
               DEFAULT_MARGIN.toFixed(2), " : une vache n'est nommée que si son score atteint le threshold, devance la deuxième d'au moins la marge et si le troupeau l'a déjà vue sous cet angle. Changer de modèle remet le suivi à zéro."),
             h("span", { class: "muted" }, ` · threshold ${threshold().toFixed(2)}${current?.threshold != null ? "" : " (par défaut)"}`)),
           select),
-        h("div", { class: "field" },
-          h("span", { class: "field-label" }, "Calcul",
-            tip(`Sur ${HERE} : la détection, les embeddings, le suivi et la reconnaissance tournent ici même (la détection sur le CPU, les embeddings sur WebGPU si disponible), sans rien envoyer pendant le direct. `,
-              "Le serveur ne fournit que le modèle et les embeddings du troupeau ; le modèle (environ 40 à 90 Mo) est téléchargé une seule fois puis gardé en cache. ",
-              "Sur le serveur : chaque image est envoyée à l'ordinateur, qui l'analyse. Si le calcul local échoue, le direct bascule tout seul sur le serveur.")),
-          segmented([{ value: "device", label: DEVICE_LABEL }, { value: "server", label: "Serveur" }],
-            state.compute, (value) => {
-              state.compute = value;
-              localStorage.setItem(COMPUTE_KEY, value);
-              if (state.running) reset();
-            }))));
+        computeField()));
   }
 
   function renderControls() {
