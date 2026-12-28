@@ -5,6 +5,10 @@ import numpy as np
 TARGET_FALSE_ACCEPTS = 0.05
 # How sure the suggested threshold must be to name at most TARGET_FALSE_ACCEPTS of unknown cows.
 CONFIDENCE = 0.9
+# A cow's score is the mean of her this many most similar herd photos (her best one when she has a single photo):
+# one photo of the wrong cow, such as a neighbour a census track took for her, cannot name a cow on its own.
+# Recognition (server, phone) and evaluation score cows the same way, so calibrated thresholds fit.
+TOP_PHOTOS = 2
 # A photo whose mean similarity to the other photos of her cow falls this far below the cow's usual is shown for
 # checking; on real herds such photos were mostly another cow, a cut-off or a dark view.
 SUSPECT_DROP = 0.1
@@ -40,12 +44,32 @@ def _at_most(k: int, n: int, p: float) -> float:
 
 
 def best_per_cow(similarities: np.ndarray, gallery_cows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Collapse photo similarities (queries x photos) to each cow's best photo (queries x cows)."""
+    """Collapse photo similarities (queries x photos) to each cow's score (queries x cows): the mean of her TOP_PHOTOS
+    most similar photos, leaving out excluded (-inf) ones; -inf when none of hers can be compared."""
     cows = np.unique(gallery_cows)
     scores = np.full((similarities.shape[0], len(cows)), -np.inf, dtype=np.float32)
     for column, cow in enumerate(cows):
-        scores[:, column] = similarities[:, gallery_cows == cow].max(axis=1)
+        top = -np.sort(-similarities[:, gallery_cows == cow], axis=1)[:, :TOP_PHOTOS]
+        finite = np.isfinite(top)
+        counted = finite.sum(axis=1)
+        total = np.where(finite, top, 0).sum(axis=1)
+        scores[:, column] = np.where(counted > 0, total / np.maximum(counted, 1), -np.inf)
     return cows, scores
+
+
+def rank_cows(similarities: np.ndarray, cow_ids: np.ndarray) -> list[tuple[int, float, int]]:
+    """The herd cows for one query, best first: (cow id, score as best_per_cow gives it, row of her closest photo).
+    Excluded photos are -inf."""
+    found: dict[int, tuple[int, list[float]]] = {}
+    for row in np.argsort(-similarities, kind="stable"):
+        value = float(similarities[row])
+        if not np.isfinite(value):
+            break
+        closest, values = found.setdefault(int(cow_ids[row]), (int(row), []))
+        if len(values) < TOP_PHOTOS:
+            values.append(value)
+    ranked = [(cow, sum(values) / len(values), closest) for cow, (closest, values) in found.items()]
+    return sorted(ranked, key=lambda item: -item[1])
 
 
 def suggest_threshold(impostor: np.ndarray, target: float = TARGET_FALSE_ACCEPTS,
@@ -70,8 +94,8 @@ def retrieval_report(queries: np.ndarray, query_cows: np.ndarray, gallery: np.nd
                      query_groups: np.ndarray | None = None, gallery_groups: np.ndarray | None = None) -> dict:
     """Score each query against the gallery the same way recognition does.
 
-    `genuine` is the best similarity to the query's own cow. `impostor` is the best similarity
-    to any other cow, which is what an unknown cow would score. With groups (see group_of), a query
+    `genuine` is the score of the query's own cow (see best_per_cow). `impostor` is the best score of any other cow,
+    which is what an unknown cow would score. With groups (see group_of), a query
     is never compared with photos of its own group, so the frames of a clip cannot vouch for each other.
     """
     similarities = queries @ gallery.T
@@ -152,6 +176,24 @@ def herd_report(cow_ids: np.ndarray, vectors: np.ndarray, groups: np.ndarray,
     sizes = dict(zip(*np.unique(groups, return_counts=True)))
     return {**report, "clip_photos": int(sum(sizes[group] > 1 for group in groups[queries])),
             "training_photos": int((~queries).sum())}
+
+
+def mixed_views(cow_ids: np.ndarray, vectors: np.ndarray, photo_ids: np.ndarray, groups: np.ndarray) -> list[int]:
+    """Photos that fit far worse than the other views of their cow from the same clip (see group_of): a census track
+    that took a neighbour for her. A photo of another day is never one: it is expected to look different, and it is
+    what the herd needs most. Clips with fewer than SUSPECT_PHOTOS views of the cow are left alone."""
+    groups = np.asarray(groups)
+    odd = []
+    for cow in np.unique(cow_ids):
+        for group in np.unique(groups[cow_ids == cow]):
+            rows = np.flatnonzero((cow_ids == cow) & (groups == group))
+            if len(rows) < SUSPECT_PHOTOS:
+                continue
+            own = vectors[rows] @ vectors[rows].T
+            fit = (own.sum(axis=1) - own.diagonal()) / (len(rows) - 1)
+            usual = float(np.median(fit))
+            odd += [int(photo_ids[row]) for row, score in zip(rows, fit) if usual - score >= SUSPECT_DROP]
+    return odd
 
 
 def suspects(cow_ids: np.ndarray, vectors: np.ndarray, photo_ids: np.ndarray, cow) -> list[dict]:

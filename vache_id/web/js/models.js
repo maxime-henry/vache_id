@@ -87,6 +87,22 @@ export default function modelsView(root) {
     ].map((text) => h("span", { class: "chip" }, text)));
   }
 
+  // How the threshold was set: by the automatic calibration on photos of other days, by hand, or not yet.
+  function calibration(model) {
+    const done = model.metrics.calibration;
+    if (!done) return null;
+    const when = date(done.at);
+    const aside = done.set_aside ? ` ${done.set_aside} ${done.set_aside === 1 ? "photo qui ne ressemblait pas à sa vache a été mise" : "photos qui ne ressemblaient pas à leur vache ont été mises"} de côté.` : "";
+    if (done.source === "manual") {
+      return h("p", { class: "caption calibration" }, `Threshold réglé à la main le ${when}.${done.suggested != null ? ` Le calibrage automatique proposerait ${done.suggested.toFixed(3)}.` : ""}${aside} `,
+        button("Revenir au calibrage automatique", () => update(model, { auto_threshold: true }), "plain small"));
+    }
+    if (done.suggested != null) {
+      return h("p", { class: "caption calibration" }, `Calibré automatiquement le ${when} sur ${done.queries} photos de ${done.cows} vaches, chacune comparée aux photos de ses autres jours.${aside}`);
+    }
+    return h("p", { class: "caption calibration" }, `Pas encore calibré sur ce troupeau (${when}) : il faut des photos d'autres jours, ${done.queries} comparaisons et ${done.cows} vaches pour l'instant, sur ${done.needed?.queries ?? 20} et ${done.needed?.cows ?? 3}. Confirmez des vaches dans Identifier ou dans « À identifier ».${aside}`);
+  }
+
   function renderList() {
     if (!store.models.length) {
       put(list, empty("Aucun modèle", "Ajoutez DINOv2 ci-dessous. Il distingue bien les motifs de robe sans aucun entraînement."));
@@ -121,6 +137,7 @@ export default function modelsView(root) {
             ].filter(Boolean).join(" · "))),
           actions),
         metricsLine(model),
+        calibration(model),
         chips(model.settings),
         panel);
       if (reports.has(model.id)) showReport(model, panel, reports.get(model.id));

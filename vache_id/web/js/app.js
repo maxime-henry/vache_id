@@ -2,6 +2,7 @@ import { ACTIVE, TOUCH, h, localTools, refresh, store, watchJob, put } from "./c
 import herdView from "./herd.js";
 import identifyView from "./identify.js";
 import modelsView from "./models.js";
+import { count, flush } from "./outbox.js";
 import trainView from "./train.js";
 
 const VIEWS = { identify: identifyView, herd: herdView, models: modelsView, train: trainView };
@@ -35,18 +36,31 @@ function route() {
 function renderStatus() {
   const job = store.job;
   const running = showLocalTools && job && ACTIVE.includes(job.status);
-  navStatus.hidden = !running;
+  const suggested = showLocalTools && !running && store.status?.retraining?.ready;
+  navStatus.hidden = !running && !suggested;
   put(navStatus, running ? h("a", { class: "pill running", href: "#/train" }, h("i"),
-    `Entraînement ${job.steps ? Math.round((job.step / job.steps) * 100) : 0}%`) : null);
+    `Entraînement ${job.steps ? Math.round((job.step / job.steps) * 100) : 0}%`)
+    : suggested ? h("a", { class: "pill suggested", href: "#/train" }, "Réentraînement conseillé") : null);
 }
 
 function renderOffline() {
-  banner.hidden = !store.offline;
+  banner.hidden = !store.offline && !store.outbox;
+  const waiting = store.outbox ? ` ${store.outbox === 1 ? "1 réponse attend" : `${store.outbox} réponses attendent`} sur ${TOUCH ? "ce téléphone" : "cet appareil"} d'être ${store.outbox === 1 ? "envoyée" : "envoyées"} au serveur.` : "";
   if (store.offline) {
-    put(banner, h("span", {}, `Serveur éteint ou hors de portée. Dans Identifier, les photos et le mode En direct peuvent toujours reconnaître les vaches sur ${TOUCH ? "ce téléphone" : "cet appareil"} avec le troupeau enregistré. `),
+    put(banner, h("span", {}, `Serveur éteint ou hors de portée. Dans Identifier, les photos et le mode En direct peuvent toujours reconnaître les vaches sur ${TOUCH ? "ce téléphone" : "cet appareil"} avec le troupeau enregistré.${waiting} `),
       h("a", { href: "/offline" }, "Démarrer le serveur"));
+  } else if (store.outbox) {
+    put(banner, h("span", {}, waiting.trim()));
   }
 }
+
+// Answers given while the server was out of reach leave as soon as it answers again.
+let wasOffline = store.offline;
+store.subscribe(() => {
+  if (wasOffline && !store.offline) flush();
+  wasOffline = store.offline;
+});
+window.addEventListener("online", () => flush());
 
 store.subscribe(() => {
   const available = localTools();
@@ -59,7 +73,11 @@ store.subscribe(renderStatus);
 store.subscribe(renderOffline);
 window.addEventListener("hashchange", route);
 route();
-refresh("status").then(() => { if (localTools() && store.status.training) watchJob(store.status.training); }).catch(() => {});
+if (globalThis.indexedDB) count();
+refresh("status").then(() => {
+  if (localTools() && store.status.training) watchJob(store.status.training);
+  if (!store.offline) flush();
+}).catch(() => {});
 
 // Shows the offline page (with its start button) instead of the browser's error when the server is off, and keeps
 // the app itself, the herd lists and the on-device runtime so that identification works without the server.

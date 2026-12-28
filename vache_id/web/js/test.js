@@ -1,23 +1,30 @@
 import { fingerprint, scatter } from "./charts.js";
-import { cowProfileSummary } from "./cow-profile.js";
+import { milkStatus } from "./cow-profile.js";
 import {
-  DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, busy, button, cowColor, cowLabel, cowNumberInput, date,
-  decide as rule, dropTarget, empty, filePicker, h, localTools, numberCow, percent, progress, refresh, reveal,
-  revealWhen, score, segmented, store, tip, toast, ndjson, photoUrl, put, waiting } from "./core.js";
+  DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, VIEW_NAMES, api, busy, button, cowColor, cowLabel, date,
+  decide as rule, dropTarget, empty, filePicker, h, localTools, percent, progress, refresh, reveal,
+  score, segmented, store, tip, toast, ndjson, photoUrl, put, waiting } from "./core.js";
 import { COMPUTE_KEY, DEVICE_LABEL, HERE, openLocal, preferredCompute } from "./ondevice.js";
+import { confirm, forget } from "./outbox.js";
+import { answered, cowQuestion, tagChip } from "./question.js";
 
 const TOP_FEATURES = 20;
 const isVideo = (file) => file.type.startsWith("video/") || /\.(mp4|mov|m4v|avi)$/i.test(file.name);
 
 const signed = (value) => `${value >= 0 ? "+" : "−"}${Math.abs(value).toFixed(4)}`;
 const sum = (values) => values.reduce((total, value) => total + value, 0);
+const plural = (count, one, many) => `${count} ${count === 1 ? one : many}`;
 
 export default function photoView(root, modelParam) {
   const state = { modelId: null, threshold: FALLBACK_THRESHOLD, margin: DEFAULT_MARGIN, compute: preferredCompute(),
     run: null, timer: null, sorted: false, fingerprint: null };
   const initial = h("div", { class: "card loading-card", role: "status" }, waiting("Chargement des modèles…"));
   const results = h("div", { class: "results" }, initial);
-  const toolbar = h("div", { class: "toolbar card", hidden: true });
+  // Model, compute, threshold and margin are expert settings: only on the PC running Vache ID. Elsewhere the
+  // default model decides with its own threshold, on the phone when it can.
+  const settings = h("div", { class: "toolbar" });
+  const toolbar = h("details", { class: "card expert", hidden: true },
+    h("summary", {}, "Réglages experts", h("span", { class: "caption" }, " · modèle, calcul, threshold")), settings);
   const picker = filePicker({ onFiles: ([file]) => start(file) });
   const drop = h("label", { class: "dropzone", hidden: true }, picker,
     h("strong", {}, TOUCH ? "Prendre ou choisir une photo ou une vidéo" : "Déposez une photo ou une vidéo"),
@@ -26,7 +33,7 @@ export default function photoView(root, modelParam) {
       : "ou cliquez pour choisir · chaque vache visible est repérée et reconnue séparément"));
   dropTarget(drop, ([file]) => start(file));
 
-  root.append(toolbar, drop, results);
+  root.append(drop, toolbar, results);
 
   const model = () => store.modelOptions.find((item) => item.id === state.modelId);
   // The threshold and the margin only change the verdicts: they show up with the first capture.
@@ -35,6 +42,7 @@ export default function photoView(root, modelParam) {
 
   function renderToolbar() {
     const current = model();
+    toolbar.hidden = !localTools();
     const select = h("select", {
       onChange: () => { choose(select.value); start(state.run?.file); },
     }, store.modelOptions.map((item) => h("option", { value: item.id, selected: item.id === state.modelId }, item.name)));
@@ -82,14 +90,14 @@ export default function photoView(root, modelParam) {
         marginRange),
       h("div", { class: "toolbar-action" }, save),
     ];
-    put(toolbar,
+    put(settings,
       h("label", { class: "field grow" }, h("span", { class: "field-label" }, "Modèle",
         tip("Le réseau qui transforme chaque image en embedding (une liste de 512 nombres). Chaque modèle a son propre threshold et son propre index des photos du troupeau : changer de modèle relance l'analyse.")),
       select),
       h("div", { class: "field" },
         h("span", { class: "field-label" }, "Calcul des photos",
           tip(`Sur ${HERE} : la photo reste ici et le modèle utilise le dernier troupeau enregistré sur l'appareil. `,
-            "Le serveur est nécessaire pour les vidéos, l'analyse détaillée et l'ajout au troupeau.")),
+            "Le serveur est nécessaire pour les vidéos, la lecture des boucles et l'analyse détaillée.")),
         store.offline ? h("span", {}, `${DEVICE_LABEL} · hors ligne`)
           : segmented([{ value: "device", label: DEVICE_LABEL }, { value: "server", label: "Serveur" }], state.compute, (value) => {
             if (state.compute === value) return;
@@ -117,8 +125,9 @@ export default function photoView(root, modelParam) {
     const run = state.run = {
       file, frames: [], tracks: new Map(), track: null, gallery: null, indexing: null,
       selected: 0, follow: true, complete: false, error: null, device, step: null, kept: null,
-      // The server keeps each cow's good views under `capture`; `saved` maps tracks to the cows they joined.
-      capture: null, newCowViews: 2, saved: new Map(),
+      // The server keeps each cow's good views under `capture`; `tags` holds what her ear tag said; `saved` maps
+      // tracks to the answers given, `correcting` the named cows the operator says are someone else.
+      capture: null, tags: new Map(), saved: new Map(), correcting: new Set(), skipped: new Set(),
     };
     renderResults();
     try {
@@ -145,12 +154,13 @@ export default function photoView(root, modelParam) {
           if (run.follow) run.selected = run.frames.length - 1;
           if (run.frames.length === 1) renderResults();
           else { renderFilm(); renderSelected(); }
+        } else if (event.type === "tags") {
+          run.tags.set(event.track, event);
+          if (run.frames.length) renderVerdicts();
         } else if (event.type === "done") {
           run.complete = true;
-          run.newCowViews = event.new_cow_views;
           renderSelected();
           renderStage();
-          addStrangers(run);
         }
       }
       if (!run.complete) throw new Error("La connexion a été coupée avant la fin de l’analyse.");
@@ -183,31 +193,6 @@ export default function photoView(root, modelParam) {
 
   const slots = {};
 
-  // Every cow judged unknown with enough good views joins the herd as a new cow without number, so the herd grows
-  // as you test; you give it its ear tag number here or later on the herd page. A capture that is itself a herd
-  // photo is left alone: its cow was only excluded from the comparison, not unknown.
-  async function addStrangers(run) {
-    if (!run.capture || run.frames.some((frame) => frame.duplicates.length)) return;
-    const strangers = [...run.tracks.values()]
-      .filter((cow) => decide(cow) === "unknown" && cow.views >= run.newCowViews && !run.saved.has(cow.track));
-    for (const cow of strangers) {
-      try {
-        const saved = await api(`/captures/${run.capture}/save`, { method: "POST", body: { track: cow.track } });
-        run.saved.set(cow.track, saved.cow);
-      } catch (error) {
-        if (error.status !== 409) toast(error.message, "error");
-      }
-    }
-    if (!run.saved.size) return;
-    await refresh("cows", "status").catch(() => {});
-    if (run !== state.run) return;
-    const [first] = run.saved.values();
-    toast(run.saved.size === 1
-      ? `Vache inconnue ajoutée au troupeau : ${first.name}. Donnez-lui son numéro.`
-      : `${run.saved.size} vaches inconnues ajoutées au troupeau, sans numéro pour l'instant.`);
-    renderVerdicts();
-  }
-
   function cardHead(title, help, ...extra) {
     return h("div", { class: "card-head" }, h("h2", {}, title, help && tip(help)), ...extra);
   }
@@ -216,6 +201,7 @@ export default function photoView(root, modelParam) {
     const run = state.run;
     drop.classList.toggle("compact", Boolean(run));
     renderTuning();
+    for (const key of Object.keys(slots)) delete slots[key];
     if (!run) return put(results);
     if (run.error) {
       return put(results, h("div", { class: "card notice error" }, h("strong", {}, "Impossible de traiter cette capture. "), run.error));
@@ -231,7 +217,6 @@ export default function photoView(root, modelParam) {
     slots.frameLabel = h("span", { class: "muted" });
     slots.play = button("Lecture", togglePlay, "secondary small");
     slots.decision = h("div", { class: "decision" });
-    slots.matches = h("div", { class: "matches" });
     const overview = h("div", { class: "grid two" },
       h("section", { class: "card" },
         cardHead("Vaches repérées", `Chaque vache trouvée par le détecteur est encadrée puis reconnue séparément. Pour une vidéo, environ une image par seconde est analysée (20 au maximum) et chaque vache est suivie d'une image à l'autre : ses embeddings sont moyennés pour elle seule. ${TOUCH ? "Touchez" : "Cliquez sur"} un cadre ou une vache pour afficher son analyse.`, slots.stage),
@@ -239,8 +224,17 @@ export default function photoView(root, modelParam) {
         slots.tracks,
         h("div", { class: "row between" }, slots.frameLabel, slots.play),
         slots.film),
-      h("section", { class: "card" }, cardHead("Décision", "Le score d'une vache du troupeau est celui de sa photo la plus ressemblante. La vache au meilleur score est acceptée si ce score atteint le threshold et devance la deuxième d'au moins la marge ; sinon la réponse est « incertaine ». Pour une vidéo, les embeddings de la vache suivie sont moyennés au fil de la lecture, en ignorant les vues médiocres (vache coupée par le bord, trop petite ou mal détectée) : la décision « Final » combine toutes les bonnes vues."), slots.decision));
-    const matches = h("section", { class: "card" }, cardHead("Vaches les plus proches", "Les 5 vaches du troupeau dont une photo ressemble le plus à la vache sélectionnée. La barre montre le score de similarité, le trait noir le threshold. « Cette image seule » est le score de l'image affichée, sans la moyenne avec les autres images de la vidéo."), slots.matches);
+      h("section", { class: "card" }, cardHead("Décision", "Le score d'une vache du troupeau est la moyenne de ses deux photos les plus ressemblantes. La vache au meilleur score est nommée si ce score atteint le threshold, devance la deuxième d'au moins la marge, et si le troupeau l'a déjà vue sous cet angle (de face ou de côté) ; sinon l'application vous demande qui c'est. Une boucle lue sur plusieurs vues nomme la vache. Pour une vidéo, les embeddings de la vache suivie sont moyennés au fil de la lecture, en ignorant les vues médiocres (vache coupée par le bord, trop petite ou mal détectée) : la décision « Final » combine toutes les bonnes vues."), slots.decision));
+    // The scores, fingerprints and embedding map are for the PC running Vache ID.
+    if (!localTools()) {
+      put(results, overview);
+      renderStage();
+      renderFilm();
+      renderSelected();
+      return;
+    }
+    slots.matches = h("div", { class: "matches" });
+    const matches = h("section", { class: "card" }, cardHead("Vaches les plus proches", "Les 5 vaches du troupeau qui ressemblent le plus à la vache sélectionnée (moyenne de leurs deux photos les plus proches). La barre montre le score de similarité, le trait noir le threshold. « Cette image seule » est le score de l'image affichée, sans la moyenne avec les autres images de la vidéo."), slots.matches);
     if (run.device) {
       put(results, overview, matches);
       renderStage();
@@ -327,7 +321,7 @@ export default function photoView(root, modelParam) {
             h("code", {}, "photo_id"), ", ", h("code", {}, "vector"), "). Chaque vector est un BLOB de 512 float32, soit 2 048 octets. Les nouvelles photos sont indexées automatiquement ; les embeddings sont supprimés avec leur photo ou leur modèle."),
           h("li", {}, h("b", {}, "Cadre de la vache sur chaque photo"), " : colonne ", h("code", {}, "box"), " de la table ", h("code", {}, "photos"),
             ". Il est trouvé par le détecteur à l'ajout de la photo (la plus grande vache visible), ou à la première indexation pour les photos plus anciennes. Les embeddings sont calculés sur ce recadrage ; sans vache détectée, la photo entière est utilisée."),
-          h("li", {}, h("b", {}, "Embedding de la capture testée"), " : calculé en mémoire et envoyé au navigateur, jamais enregistré. Les meilleures vues de chaque vache repérée restent en mémoire une demi-heure : une vache inconnue avec assez de bonnes vues rejoint aussitôt le troupeau, sans numéro ; les autres seulement si vous cliquez sur « Ajouter au troupeau »."),
+          h("li", {}, h("b", {}, "Embedding de la capture testée"), " : calculé en mémoire et envoyé au navigateur, jamais enregistré. Les meilleures vues de chaque vache repérée restent en mémoire une demi-heure : elles ne rejoignent le troupeau que lorsque vous dites quelle vache c'est (ou confirmez celle qui est proposée)."),
           h("li", {}, h("b", {}, "Photos"), " : ", path("photos", "<id>.jpg"), " (et ", h("code", {}, "<id>_thumb.jpg"), " pour les vignettes). ",
             h("b", {}, "Poids des modèles"), " : ", path("models", "<id>.pth"), ". ",
             h("b", {}, "Thresholds et métriques"), " : table ", h("code", {}, "models"), " de la même base."))));
@@ -409,12 +403,24 @@ export default function photoView(root, modelParam) {
   }
 
   function decide(cow) {
-    return rule(cow.matches, state.threshold, state.margin);
+    return rule(cow.matches, state.threshold, state.margin, cow.view);
+  }
+
+  // The herd cow named for a followed cow: by her ear tag read on several views, else by her coat when sure.
+  function named(cow) {
+    const tagged = state.run?.tags.get(cow.track)?.cow_id;
+    const id = tagged ?? (decide(cow) === "known" ? cow.matches[0].cow_id : null);
+    if (id == null) return null;
+    const known = store.cows.find((item) => item.id === id);
+    return { id, label: known ? cowLabel(known) : cow.matches.find((match) => match.cow_id === id)?.name ?? "?",
+      cow: known, byTag: tagged != null };
   }
 
   function verdict(cow) {
-    const outcome = decide(cow);
-    return outcome === "known" ? cow.matches[0].name : outcome === "unsure" ? "Incertaine" : "Inconnue";
+    const answer = state.run?.saved.get(cow.track);
+    if (answer?.cow) return cowLabel(answer.cow);
+    const found = named(cow);
+    return found ? found.label : decide(cow) === "unsure" ? "Incertaine" : "Inconnue";
   }
 
   function renderSelected() {
@@ -426,11 +432,11 @@ export default function photoView(root, modelParam) {
     if (!cow) {
       renderScene(view);
       put(slots.decision, h("p", { class: "muted" }, "Aucune vache repérée. Approchez-vous et cadrez une vache entière."));
-      put(slots.matches, h("p", { class: "muted" }, "Aucune vache à comparer."));
+      if (slots.matches) put(slots.matches, h("p", { class: "muted" }, "Aucune vache à comparer."));
       return;
     }
-    renderMatches(cow);
-    if (!run.device) {
+    if (slots.matches) renderMatches(cow);
+    if (slots.compare) {
       renderCompare(cow);
       renderFingerprint(cow);
       renderMap(cow);
@@ -594,21 +600,26 @@ export default function photoView(root, modelParam) {
     results.style.setProperty("--threshold", `${Math.max(0, state.threshold) * 100}%`);
     const [best, second] = cow.matches;
     const outcome = decide(cow);
-    const accepted = outcome === "known";
+    const found = named(cow);
+    const tags = run.tags.get(cow.track);
     const final = run.complete && run.selected === run.frames.length - 1;
     const images = `${cow.frames} ${cow.frames === 1 ? "image" : "images"}`;
     const stage = run.frames.length === 1 && final ? "Photo unique" : final ? `Final · ${images} combinées` : `${images} · image ${frame.index} sur ${run.frames.length}${run.complete ? "" : "+"}`;
     const lead = best && second ? best.score - second.score : null;
     let reason;
     if (!best) reason = "Le troupeau n'a aucune photo à comparer pour ce modèle.";
-    else if (accepted) reason = `${best.name} obtient ${score(best.score)}, soit ${(best.score - state.threshold).toFixed(3)} au-dessus du threshold.${second ? ` La suivante, ${second.name}, a un score inférieur de ${lead.toFixed(3)}.` : ""}`;
-    else if (outcome === "unsure") reason = `${best.name} (${score(best.score)}) passe le threshold, mais ${second.name} n'est qu'à ${lead.toFixed(3)} derrière, sous la marge de ${state.margin.toFixed(2)} : les deux sont plausibles, donc aucun nom n'est donné. Vérifiez la boucle d'oreille.`;
-    else reason = `La vache la plus proche, ${best.name}, obtient ${score(best.score)} : ${(state.threshold - best.score).toFixed(3)} sous le threshold, donc cette vache est considérée comme absente du troupeau.`;
+    else if (found?.byTag) reason = `Sa boucle ${found.cow?.number ?? ""} a été lue sur plusieurs vues.`;
+    else if (outcome === "known") reason = `${best.name} obtient ${score(best.score)}, soit ${(best.score - state.threshold).toFixed(3)} au-dessus du threshold.${second ? ` La suivante, ${second.name}, a un score inférieur de ${lead.toFixed(3)}.` : ""}`;
+    else if (outcome === "unsure" && lead != null && lead < state.margin) reason = `${best.name} (${score(best.score)}) et ${second.name} sont trop proches (${lead.toFixed(3)} d'écart) pour choisir : dites laquelle c'est.`;
+    else if (outcome === "unsure") reason = `Elle ressemble à ${best.name} (${score(best.score)}), mais le troupeau ne l'a jamais vue ${VIEW_NAMES[cow.view]} : confirmez.`;
+    else reason = `La plus ressemblante, ${best.name}, n'obtient que ${score(best.score)}, sous le threshold de ${state.threshold.toFixed(2)}.`;
     const set = cow.frames - cow.good_frames;
     put(slots.decision,
       h("span", { class: "eyebrow" }, run.tracks.size > 1 ? `Vache ${cow.track} · ${stage}` : stage),
-      h("div", { class: `verdict ${accepted ? "known" : "unknown"}` }, accepted ? best.name : outcome === "unsure" ? "Incertaine" : "Vache inconnue"),
-      accepted ? cowProfileSummary(best.cow_id) : null,
+      h("div", { class: `verdict ${found ? "known" : "unknown"}` }, found ? found.label : outcome === "unsure" ? "Incertaine" : "Vache inconnue"),
+      tags && !found?.byTag ? tagChip(tags) : null,
+      found?.cow ? h("div", { class: "row verdict-meta" }, milkStatus(found.cow, { large: true }),
+        h("a", { href: `#/herd/${found.id}` }, "Fiche")) : null,
       h("div", { class: "gauge" },
         h("span", { class: "gauge-fill", style: { width: `${Math.max(0, best?.score ?? 0) * 100}%` } }),
         h("i", { class: "bar-threshold" })),
@@ -620,83 +631,82 @@ export default function photoView(root, modelParam) {
       set && !cow.good_frames ? h("p", { class: "caption" }, "Aucune bonne vue de cette vache (coupée par le bord, trop petite ou mal détectée) : la décision repose sur des vues médiocres, à confirmer.") : null,
       visible ? null : h("p", { class: "caption" }, "Cette vache n'apparaît pas sur l'image affichée : sa dernière décision connue est conservée."),
       frame.duplicates?.length ? h("p", { class: "caption" }, "Cette image exacte est déjà dans le troupeau : cette photo a été exclue de la comparaison.") : null,
-      run.device ? h("p", { class: "caption" }, store.offline
-        ? "L’ajout au troupeau et l’analyse détaillée nécessitent le serveur."
-        : "Pour ajouter cette photo au troupeau ou voir l’analyse détaillée, choisissez « Serveur ».")
-        : run.saved.has(cow.track) ? savedCard(cow) : enrollForm(cow, accepted ? best : null),
+      answerArea(cow, found, tags),
     );
   }
 
-  // A newly enrolled cow can receive its tag, merge with the cow that already has it, or be removed.
-  function savedCard(cow) {
+  // Once she is named, one tap confirms it; otherwise (or when it is not her) the operator says who she is. Each
+  // answer adds her best views to that cow, photos of another day that the herd learns from.
+  function answerArea(cow, found, tags) {
     const run = state.run;
+    if (!run.complete) return null;
     const saved = run.saved.get(cow.track);
-    const input = cowNumberInput({ required: true, enterKeyHint: "done", "aria-label": "Numéro de boucle" });
-    const save = h("button", { class: "button primary small", type: "submit" }, "Enregistrer");
-    revealWhen(save, () => Boolean(input.value), input);
-    const undo = button("Annuler l'ajout", () => busy(undo, async () => {
-      await api(`/cows/${saved.id}`, { method: "DELETE" });
-      run.saved.delete(cow.track);
-      await refresh("cows", "status");
-      toast(`${cowLabel(saved)} retirée du troupeau.`);
-      renderDecision();
-    }), "plain small");
-    return h("div", { class: "enroll" },
-      h("span", { class: "field-label" }, saved.unnamed ? "Ajoutée au troupeau, sans numéro" : "Ajoutée au troupeau",
-        tip("Une vache inconnue dont la capture offre de bonnes vues (cadrée entière, assez grande, bien détectée) rejoint automatiquement le troupeau avec ses meilleures vues. Elle sert aussitôt à reconnaître les captures suivantes. Retrouvez-la dans Troupeau → Sans numéro.")),
-      h("p", {}, "Enregistrée comme ", h("a", { href: `#/herd/${saved.id}` }, cowLabel(saved)), saved.unnamed
-        ? ". Saisissez le numéro de sa boucle ; s'il existe déjà, les deux fiches sont réunies."
-        : "."),
-      saved.unnamed ? h("form", {
-        class: "row",
-        onSubmit: async (event) => {
-          event.preventDefault();
-          const named = await busy(save, () => numberCow(saved, input.value));
-          if (!named) return;
-          run.saved.set(cow.track, named);
-          await refresh("cows", "status").catch(() => {});
-          toast(named.id === saved.id ? `${cowLabel(named)} enregistrée.` : `Réunie avec ${cowLabel(named)}.`);
-          renderDecision();
-        },
-      }, input, save) : null,
-      saved.unnamed ? h("div", { class: "row" }, undo) : null);
-  }
-
-  function enrollForm(cow, suggested) {
-    const run = state.run;
-    if (!cow.views) {
+    if (saved) return answeredLine(cow, saved);
+    const canAdd = run.device ? Boolean(cow.crop) : cow.views > 0;
+    if (!canAdd) {
       return h("p", { class: "enroll hint" }, "Aucune bonne vue de cette vache (coupée par le bord, trop petite, mal détectée, sombre, floue ou mêlée à une autre vache) : rien à ajouter au troupeau depuis cette capture.");
     }
-    const tag = cowNumberInput({ placeholder: "N° de boucle (facultatif)", hidden: true, "aria-label": "Numéro de boucle" });
-    const choice = h("select", {
-      onChange: () => { tag.hidden = choice.value !== "new"; if (!tag.hidden) tag.focus(); },
-    },
-    h("option", { value: "" }, "Choisir une vache…"),
-    store.cows.map((item) => h("option", { value: item.id, selected: item.id === suggested?.cow_id }, cowLabel(item))),
-    h("option", { value: "new" }, "Nouvelle vache…"));
-    const add = button("Ajouter au troupeau", () => busy(add, async () => {
-      if (!choice.value) throw new Error("Indiquez de quelle vache il s'agit.");
-      const fresh = choice.value === "new";
-      if (fresh && !tag.reportValidity()) return;
-      const result = await api(`/captures/${run.capture}/save`, {
-        method: "POST", body: { track: cow.track, cow_id: fresh ? null : Number(choice.value) } });
-      let target = result.cow;
-      if (fresh && tag.value) target = await numberCow(target, tag.value) ?? target;
-      if (fresh) run.saved.set(cow.track, target);
-      await refresh("cows", "status");
-      toast(fresh
-        ? `${cowLabel(target)} ajoutée au troupeau.`
-        : result.added ? `${result.added} ${result.added === 1 ? "vue ajoutée" : "vues ajoutées"} à ${cowLabel(target)}.` : "Ces vues sont déjà dans le troupeau.");
-      if (fresh) renderDecision();
-    }, "Ajout…"), "secondary");
-    revealWhen(add, () => Boolean(choice.value), choice);
-    return h("div", { class: "enroll" },
-      h("span", { class: "field-label" }, "Confirmez l'identité pour enrichir le troupeau",
-        tip("Ajouter la capture au troupeau ne ré-entraîne pas le modèle : les meilleures vues de cette vache (jusqu'à 6) rejoignent simplement la galerie de comparaison. L'effet est donc immédiat pour les prochains tests.")),
-      h("div", { class: "row" }, choice, tag, add),
-      h("span", { class: "hint" }, `${cow.views} ${cow.views === 1 ? "bonne vue" : "bonnes vues"} de cette vache. Ne l'ajoutez qu'après avoir vérifié la boucle d'oreille. Les nouvelles photos du troupeau servent immédiatement à la reconnaissance.`));
+    if (run.skipped.has(cow.track)) {
+      return h("div", { class: "enroll" }, button("Dire qui c'est", () => { run.skipped.delete(cow.track); renderDecision(); }, "plain small"));
+    }
+    if (found && !run.correcting.has(cow.track)) {
+      const yes = button(`Oui, c'est ${found.label}`, () => busy(yes, () => answer(cow, { cow_id: found.id })), "secondary small");
+      return h("div", { class: "enroll confirm" },
+        h("span", { class: "field-label" }, "C'est bien elle ?",
+          tip("Confirmer ajoute ses meilleures vues à sa fiche : des photos d'un autre jour, sous une autre lumière, qui rendent la reconnaissance plus sûre et servent au prochain entraînement.")),
+        h("div", { class: "row" }, yes,
+          button("Non", () => { run.correcting.add(cow.track); renderDecision(); }, "plain small")));
+    }
+    return h("div", { class: "enroll" }, cowQuestion({
+      matches: cow.matches.slice(0, 3), tags, chip: false,
+      answer: (choice) => answer(cow, choice),
+      skip: () => { run.skipped.add(cow.track); renderDecision(); },
+    }));
   }
 
+  function choiceLabel({ cow_id: cowId, number }) {
+    if (cowId != null) return cowLabel(store.cows.find((item) => item.id === cowId) ?? { label: "cette vache" });
+    return number ?? "une nouvelle vache sans numéro";
+  }
+
+  async function answer(cow, choice) {
+    const run = state.run;
+    if (run.device) {
+      const sent = await confirm({ cow_id: choice.cow_id, number: choice.number, source: run.file.name || "photo.jpg",
+        crops: [cow.crop] });
+      run.saved.set(cow.track, sent.kept ? { kept: sent.kept, label: choiceLabel(choice) } : sent.result);
+    } else {
+      run.saved.set(cow.track, await api(`/captures/${run.capture}/save`, { method: "POST", body: { track: cow.track, ...choice } }));
+    }
+    await refresh("cows", "status").catch(() => {});
+    if (run === state.run) renderVerdicts();
+  }
+
+  async function undo(cow) {
+    const run = state.run;
+    const saved = run.saved.get(cow.track);
+    if (saved.kept) {
+      await forget(saved.kept);
+    } else {
+      for (const id of saved.photos) await api(`/photos/${id}`, { method: "DELETE" });
+      if (saved.created) await api(`/cows/${saved.cow.id}`, { method: "DELETE" });
+    }
+    run.saved.delete(cow.track);
+    await refresh("cows", "status").catch(() => {});
+    if (run === state.run) renderVerdicts();
+  }
+
+  function answeredLine(cow, saved) {
+    if (saved.kept) {
+      return answered(`Réponse gardée sur ${HERE} pour ${saved.label} : elle partira au serveur dès qu'il répondra.`, () => undo(cow));
+    }
+    const label = cowLabel(saved.cow);
+    const text = saved.added
+      ? `${plural(saved.added, "vue ajoutée", "vues ajoutées")} à ${label}${saved.created ? " (nouvelle fiche)" : ""}.`
+      : `${label} a déjà ces vues.`;
+    return h("div", { class: "enroll" }, answered(text, saved.added ? () => undo(cow) : null),
+      saved.cow.unnamed ? h("a", { href: `#/herd/${saved.cow.id}` }, "Lui donner son numéro") : null);
+  }
   function render() {
     if (!store.modelOptions.length) {
       toolbar.hidden = drop.hidden = true;
@@ -705,7 +715,7 @@ export default function photoView(root, modelParam) {
       localTools() ? h("a", { class: "button primary", href: "#/models" }, "Ajouter un modèle") : null));
       return;
     }
-    toolbar.hidden = drop.hidden = false;
+    drop.hidden = false;
     const preferred = [modelParam, state.modelId, store.status?.default_model, store.modelOptions.at(-1)?.id]
       .find((id) => store.modelOptions.some((item) => item.id === id));
     choose(preferred);

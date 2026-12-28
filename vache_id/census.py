@@ -10,6 +10,9 @@ from PIL import Image
 NEW_COW_VIEWS = 2
 # Views kept per followed cow: its most confidently detected ones.
 MAX_VIEWS = 6
+# Views kept per followed cow for reading her ear tag: her sharpest ones, since a blurred tag reads wrong.
+TAG_VIEWS = 8
+TAG_SHARPNESS_SIDE = 480
 # Same rule as web/js/core.js (FALLBACK_THRESHOLD, DEFAULT_MARGIN, decide): keep them in sync.
 FALLBACK_THRESHOLD = 0.6
 MARGIN = 0.05
@@ -22,6 +25,15 @@ MIN_SHARPNESS = 30
 VIEW_SIZE = 224
 # Share of a view covered by another cow's box: behind a feed barrier, the neighbour would be learned too.
 CROWDED = 0.5
+# A cow's box this much wider than tall shows her flank; narrower ones show her head (face on at a feed barrier,
+# three quarters or close up). Measured on barn census crops: heads under 1.0, whole flanks from 1.5.
+FLANK_ASPECT = 1.25
+VIEWS = ("head", "flank")
+
+
+def view_of(width: float, height: float) -> str:
+    """"flank" or "head": which side of the cow a box (or a crop cut to her) shows."""
+    return "flank" if width >= FLANK_ASPECT * max(height, 1e-6) else "head"
 
 
 def view_flaw(crop: Image.Image, box: tuple[int, ...], boxes: list[tuple[int, ...]]) -> str | None:
@@ -43,12 +55,17 @@ def view_flaw(crop: Image.Image, box: tuple[int, ...], boxes: list[tuple[int, ..
     return None
 
 
-def decide(matches: list[dict], threshold: float, margin: float | None = None) -> str:
-    """"known" when the best cow clears both the threshold and the margin (MARGIN by default) over the runner-up."""
+def decide(matches: list[dict], threshold: float, margin: float | None = None, view: str | None = None) -> str:
+    """"known" when the best cow clears both the threshold and the margin (MARGIN by default) over the runner-up,
+    and, when `view` is given, has herd photos of that side of her ("views" of the match): a head is only named from
+    heads, a flank from flanks. Otherwise "unsure", or "unknown" under the threshold."""
     margin = MARGIN if margin is None else margin
     if not matches or matches[0]["score"] < threshold:
         return "unknown"
-    return "unsure" if len(matches) > 1 and matches[0]["score"] - matches[1]["score"] < margin else "known"
+    if len(matches) > 1 and matches[0]["score"] - matches[1]["score"] < margin:
+        return "unsure"
+    seen = matches[0].get("views")
+    return "unsure" if view and seen and view not in seen else "known"
 
 
 @dataclass(order=True)
@@ -56,20 +73,32 @@ class View:
     score: float
     image: bytes = field(compare=False)
     source: str = field(compare=False)
+    # Read for the ear tag only: a cut, crowded or doubtful view.
+    weak: bool = field(default=False, compare=False)
 
     def open(self) -> Image.Image:
         with Image.open(BytesIO(self.image)) as image:
             return image.convert("RGB")
 
 
-def _view(crop: Image.Image, score: float, source: str) -> View:
+def _view(crop: Image.Image, score: float, source: str, weak: bool = False) -> View:
     with BytesIO() as buffer:
         crop.save(buffer, format="JPEG", quality=95)
-        return View(score, buffer.getvalue(), source)
+        return View(score, buffer.getvalue(), source, weak)
+
+
+def _sharpness(crop: Image.Image) -> float:
+    grey = np.asarray(crop.convert("L"))
+    scale = TAG_SHARPNESS_SIDE / max(grey.shape)
+    if scale < 1:
+        grey = cv2.resize(grey, (max(1, round(grey.shape[1] * scale)), max(1, round(grey.shape[0] * scale))),
+                          interpolation=cv2.INTER_AREA)
+    return float(cv2.Laplacian(grey, cv2.CV_32F).var())
 
 
 class Views:
-    """The best good views of each followed cow (JPEG in memory) until they are saved to the herd.
+    """The best good views of each followed cow (JPEG in memory) until they are saved to the herd, and her sharpest
+    views, good or weak, read for her ear tag (a cut or crowded view may still show it).
 
     The best weak view is kept too, only to show what was seen of a cow with no good view.
     """
@@ -77,8 +106,15 @@ class Views:
     def __init__(self) -> None:
         self.good: dict[int, list[View]] = {}
         self.weak: dict[int, View] = {}
+        self.sharp: dict[int, list[View]] = {}
 
     def add(self, track: int, crop: Image.Image, score: float, source: str, good: bool) -> None:
+        sharpness = _sharpness(crop)
+        sharp = self.sharp.setdefault(track, [])
+        if len(sharp) < TAG_VIEWS or sharpness > sharp[-1].score:
+            sharp.append(_view(crop, sharpness, source, not good))
+            sharp.sort(reverse=True)
+            del sharp[TAG_VIEWS:]
         if not good:
             if track not in self.weak or score > self.weak[track].score:
                 self.weak[track] = _view(crop, score, source)
@@ -91,6 +127,14 @@ class Views:
 
     def count(self, track: int) -> int:
         return len(self.good.get(track, []))
+
+    def tag_images(self, track: int) -> list[tuple[Image.Image, bool]]:
+        """Her sharpest views, sharpest first, each with whether it is a good one."""
+        return [(view.open(), not view.weak) for view in self.sharp.get(track, [])]
+
+    def encoded(self, track: int) -> list[tuple[bytes, str]]:
+        """The good views as kept (JPEG), so that a copy saved for later decodes to the same pixels."""
+        return [(view.image, view.source) for view in self.good.get(track, [])]
 
     def cover(self, track: int) -> Image.Image | None:
         view = (self.good.get(track) or [self.weak.get(track)])[0]

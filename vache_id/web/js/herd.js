@@ -1,12 +1,25 @@
 import {
-  TOUCH, api, busy, button, cowLabel, cowNumberInput, dropTarget, empty, field, filePicker, h, hero,
+  TOUCH, api, busy, button, cowLabel, cowNumberInput, date, dropTarget, empty, field, filePicker, h, hero,
   keepAwake, localTools, ndjson, numberCow, photoUrl,
   progress, refresh, reveal, revealWhen, score, store, tip, toast, put, waiting } from "./core.js";
 import { activeMilkExclusions, cowProfileEditor, profileDate } from "./cow-profile.js";
+import { cowQuestion } from "./question.js";
 
 const UPLOAD_CHUNK = 8;
 // A cow with fewer photos is flagged by the herd check: one side, the other side and the head at least.
 const HEALTHY_PHOTOS = 3;
+// What a cow's herd photos still lack (Library._cow "missions"), most useful first.
+const MISSIONS = {
+  none: ["Aucune photo", "Elle ne peut pas être reconnue : filmez-la de côté et de face."],
+  few: ["Peu de photos", "Filmez-la quelques secondes, de côté et de face."],
+  one_day: ["Un seul jour", "Toutes ses photos datent du même jour : filmez-la un autre jour, sous une autre lumière."],
+  no_flank: ["Jamais de côté", "Aucune vue de son flanc : filmez-la de côté, entière."],
+  no_head: ["Jamais de face", "Aucune vue de sa tête : filmez-la de face, au cornadis par exemple."],
+  low_res: ["Basse résolution", "Ses photos sont petites ou lointaines : filmez-la de plus près, en pleine résolution."],
+  set_aside: ["Photos à vérifier", "Des photos ne lui ressemblent pas et ont été mises de côté : gardez-les ou déplacez-les."],
+};
+const MISSION_ORDER = Object.keys(MISSIONS);
+const SHOWN_MISSIONS = 6;
 // The latest herd census, kept while moving between the herd and its cows so its report stays visible, and the
 // herd list currently shown, which the running census keeps up to date.
 let lastCensus = null;
@@ -20,6 +33,9 @@ const suspicious = new Map();
 const plural = (count, one, many) => `${count} ${count === 1 ? one : many}`;
 const isClip = (file) => /\.(mp4|mov|m4v|avi)$/i.test(file.name);
 const searchKey = (value) => value.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().trim().replace(/\s+/g, " ");
+const ORIGINS = { manual: "ajoutée à la main", census: "recensement", confirmed: "confirmée", tag: "boucle lue" };
+// When and how a photo joined (the file name, often an iPhone's temporary one, is left to the tooltip).
+const photoCaption = (photo) => [date(photo.created_at), ORIGINS[photo.origin]].filter(Boolean).join(" · ");
 
 // Photos go by batches; a clip goes alone, and the upload then the server tell how far it is (the server reads one
 // image a second, each searched for the cow), reported to onProgress(files done, detail).
@@ -117,7 +133,7 @@ function listView(root) {
   const censusAction = h("div", { class: "herd-start-action" });
   const setup = h("section", { class: "card herd-start", "aria-labelledby": "herd-start-title", tabIndex: -1, hidden: true },
     h("h2", { id: "herd-start-title" }, "Recenser le troupeau"),
-    h("p", {}, "Filmez les vaches entières, de côté et d'assez près. Les nouvelles vaches repérées seront ajoutées sans numéro ; vous pourrez saisir leur numéro de boucle ensuite."),
+    h("p", {}, "Filmez les vaches entières, de côté et d'assez près, et leur tête au cornadis. Chaque vache reconnue (ou dont la boucle est lue) reçoit ses nouvelles photos ; les autres vous attendent dans « À identifier »."),
     censusAction);
   const openCensus = button("Recenser", () => {
     setup.hidden = !setup.hidden;
@@ -126,7 +142,11 @@ function listView(root) {
   }, "secondary", { "aria-expanded": "false" });
   const actions = h("div", { class: "row herd-actions" }, newCow, openCensus, films);
   const health = h("div", { class: "herd-health" });
-  root.append(header, actions, create, setup, report, directory, health);
+  // Cows a census could not settle, waiting for the operator to say who they are.
+  const queue = h("section", { class: "card queue", id: "herd-queue", tabIndex: -1, hidden: true });
+  // What to film next for the cows the herd knows too little of.
+  const missions = h("section", { class: "card missions", hidden: true });
+  root.append(header, actions, create, setup, report, queue, missions, directory, health);
   const navInner = document.querySelector(".nav-inner");
   const nav = navInner.closest(".nav");
   const dock = h("div", { class: "nav-cow-search", hidden: true });
@@ -304,10 +324,109 @@ function listView(root) {
         })) : null));
   }
 
-  // Film the herd (or photograph it): the server follows every cow and saves its best views, to the herd cow it
-  // clearly is or to a new cow without number. Mistakes are fixed afterwards by naming, merging or moving photos.
-  // Files go one at a time: a phone can follow each upload, and a lost connection costs only the file being sent
-  // (the census can resume from it). A cow saved from one file is already in the herd for the next.
+  // The cows waiting to be identified ({id, source, created_at, reason, views, matches, tags}), and for each the
+  // views the operator left out (another cow caught by the census).
+  let pending = null;
+  const leftOut = new Map();
+  let allMissions = false;
+
+  async function loadQueue() {
+    try {
+      pending = await api("/pending");
+    } catch (error) {
+      if (!store.offline) toast(error.message, "error");
+      pending = null;
+    }
+    renderQueue();
+  }
+
+  function renderQueue() {
+    queue.hidden = !pending?.length;
+    if (!pending?.length) return put(queue);
+    put(queue,
+      h("div", { class: "card-head" },
+        h("h2", {}, "À identifier ", h("span", { class: "count" }, pending.length),
+          tip("Les vaches qu'un recensement n'a pas pu nommer avec certitude : inconnues du troupeau, trop proches de deux vaches, jamais vues sous cet angle, ou dont deux boucles différentes ont été lues. Leurs meilleures vues attendent ici.",
+            h("br"), h("br"), "Touchez une vue pour l'écarter (une autre vache prise par erreur), puis dites qui c'est : les vues gardées rejoignent sa fiche et la rendent plus facile à reconnaître."))),
+      h("div", { class: "queue-items" }, pending.map(queueItem)));
+  }
+
+  function queueItem(item) {
+    const off = leftOut.get(item.id) ?? new Set();
+    leftOut.set(item.id, off);
+    const views = item.views.map((view) => {
+      const tile = h("button", {
+        type: "button", class: `queue-view${off.has(view.id) ? " off" : ""}`, "aria-pressed": String(!off.has(view.id)),
+        title: "Écarter cette vue, ou la garder",
+        onClick: () => {
+          if (off.has(view.id)) off.delete(view.id);
+          else off.add(view.id);
+          tile.classList.toggle("off", off.has(view.id));
+          tile.setAttribute("aria-pressed", String(!off.has(view.id)));
+        },
+      }, h("img", { src: `/api/pending/views/${view.id}/image?thumbnail=true`, alt: "", loading: "lazy", decoding: "async" }));
+      return tile;
+    });
+    return h("article", { class: "queue-item" },
+      h("div", { class: "queue-views" }, views),
+      h("p", { class: "caption" }, `${item.reason} · ${item.source} · ${profileDate(item.created_at.slice(0, 10))}`),
+      cowQuestion({
+        matches: item.matches, tags: item.tags, skipLabel: "Ignorer",
+        answer: (choice) => answerItem(item, choice),
+        skip: () => dismiss(item),
+      }));
+  }
+
+  async function answerItem(item, choice) {
+    const keep = item.views.map((view) => view.id).filter((id) => !leftOut.get(item.id)?.has(id));
+    const result = await api(`/pending/${item.id}/answer`, { method: "POST", body: { ...choice, keep } });
+    pending = pending.filter((entry) => entry.id !== item.id);
+    renderQueue();
+    toast(`${plural(result.added, "vue ajoutée", "vues ajoutées")} à ${cowLabel(result.cow)}${result.created ? " (nouvelle fiche)" : ""}.`);
+    await refresh("cows", "status").catch(() => {});
+  }
+
+  async function dismiss(item) {
+    if (!confirm("Ignorer cette vache ? Ses vues seront effacées.")) return;
+    try {
+      await api(`/pending/${item.id}`, { method: "DELETE" });
+    } catch (error) {
+      if (error.status !== 404) return toast(error.message, "error");
+    }
+    pending = pending.filter((entry) => entry.id !== item.id);
+    renderQueue();
+    refresh("status").catch(() => {});
+  }
+
+  // The cows to film next, most urgent first: without photos, with few, seen a single day, never from one side.
+  function renderMissions() {
+    const due = store.cows.filter((cow) => cow.missions?.length)
+      .sort((a, b) => MISSION_ORDER.indexOf(a.missions[0]) - MISSION_ORDER.indexOf(b.missions[0]) || a.photos - b.photos);
+    missions.hidden = !due.length;
+    if (!due.length) return put(missions);
+    const counts = MISSION_ORDER.map((key) => [key, due.filter((cow) => cow.missions.includes(key)).length])
+      .filter(([, total]) => total);
+    put(missions,
+      h("div", { class: "card-head" },
+        h("h2", {}, "À filmer",
+          tip("Ce qui manque aux photos de chaque vache pour qu'elle soit reconnue sûrement : des photos d'autres jours (une autre lumière), de côté et de face (une tête n'est nommée que si le troupeau l'a déjà vue de face, un flanc de côté), assez nettes et grandes. Calculé à partir de ses photos, sans modèle."))),
+      h("div", { class: "chips" }, counts.map(([key, total]) => h("span", { class: `chip mission ${key}` }, `${MISSIONS[key][0]} · ${total}`))),
+      h("ul", { class: "mission-rows", role: "list" }, (allMissions ? due : due.slice(0, SHOWN_MISSIONS)).map((cow) => h("li", {},
+        h("a", { class: "mission-row", href: `#/herd/${cow.id}` },
+          cow.cover_id ? h("img", { src: photoUrl(cow.cover_id), alt: "", loading: "lazy", decoding: "async" })
+            : h("span", { class: "mission-thumb", "aria-hidden": "true" }, "—"),
+          h("span", { class: "mission-body" }, h("strong", {}, cowLabel(cow)), h("span", { class: "caption" }, MISSIONS[cow.missions[0]][1])),
+          h("span", { class: "mission-chevron", "aria-hidden": "true" }, "›"))))),
+      due.length > SHOWN_MISSIONS ? button(allMissions ? "Voir moins" : `Voir les ${due.length} vaches`, () => {
+        allMissions = !allMissions;
+        renderMissions();
+      }, "plain small") : null);
+  }
+
+  // Film the herd (or photograph it): the server follows every cow and saves her best views to the herd cow her
+  // ear tag or her coat clearly names; the others wait in the queue above for the operator. Files go one at a time:
+  // a phone can follow each upload, and a lost connection costs only the file being sent (the census can resume
+  // from it). A cow saved from one file is already in the herd for the next.
   function census(files) {
     if (lastCensus && !lastCensus.done) return toast("Un recensement est déjà en cours.", "error");
     if (loadingModels) return toast("Attendez la fin de la vérification du modèle.", "error");
@@ -369,10 +488,11 @@ function listView(root) {
       run.stage = { type: "refreshing" };
       censusView?.stage();
       try {
-        await refresh("cows");
+        await refresh("cows", "status");
       } catch (error) {
         toast(`Impossible d'actualiser le troupeau : ${error.message}`, "error");
       }
+      await censusView?.queue();
       run.done = true;
       if (lastCensus === run) censusView?.update();
     }
@@ -391,6 +511,7 @@ function listView(root) {
       renderReport();
     },
     stage: () => renderStage(),
+    queue: () => loadQueue(),
   };
   censusView = view;
 
@@ -417,22 +538,22 @@ function listView(root) {
   function renderReport() {
     const run = lastCensus;
     if (!run) return put(report);
-    const created = run.cows.filter((item) => item.action === "created");
-    const known = run.cows.filter((item) => item.action === "known");
-    const skipped = run.cows.filter((item) => item.action === "skipped");
-    const added = known.reduce((sum, item) => sum + item.added, 0);
+    const by = (action) => run.cows.filter((item) => item.action === action);
+    const [known, tagged, queued, skipped] = ["known", "tag", "queued", "skipped"].map(by);
+    const added = [...known, ...tagged].reduce((sum, item) => sum + item.added, 0);
+    const waiting = new Set(queued.map((item) => item.pending_id));
     const parts = [
-      plural(created.length, "nouvelle vache sans numéro", "nouvelles vaches sans numéro"),
-      `${plural(known.length, "vache reconnue", "vaches reconnues")}${added ? ` (+${plural(added, "photo", "photos")})` : ""}`,
-      skipped.length ? plural(skipped.length, "ignorée", "ignorées") : null,
+      `${plural(known.length + tagged.length, "vache reconnue", "vaches reconnues")}${tagged.length ? ` (dont ${tagged.length} à sa boucle)` : ""}${added ? ` · +${plural(added, "photo", "photos")}` : ""}`,
+      waiting.size ? plural(waiting.size, "vache à identifier", "vaches à identifier") : null,
+      skipped.length ? plural(skipped.length, "mal vue", "mal vues") : null,
     ].filter(Boolean);
     slots.stage = h("div", { class: "stage-line", role: "status" });
     put(report, h("section", { class: "card census" },
       h("div", { class: "card-head" },
         h("h2", {}, run.done ? (run.error ? "Recensement interrompu" : "Recensement terminé") : "Recensement en cours",
-          tip("Chaque vache repérée est suivie d'une image à l'autre, puis comparée au troupeau avec le modèle « ", run.model.name,
-            " ». Reconnue (score au-dessus du threshold, avec la marge) : ses meilleures vues s'ajoutent à ses photos. Une inconnue devient une vache sans numéro si elle est bien visible (au moins deux bonnes vues pour une vidéo qui fournit plusieurs images). Incertaine ou mal vue : elle est ignorée.",
-            h("br"), h("br"), "Une même vache vue dans plusieurs fichiers n'est enregistrée qu'une fois. Une vidéo est lue sur toute sa longueur : jusqu'à 3 images par seconde, la plus nette de chaque instant (60 au plus). Filmez lentement, bien éclairé ; 1080p suffit.")),
+          tip("Chaque vache repérée est suivie d'une image à l'autre. Sa boucle, lue sur au moins deux vues avec le numéro d'une vache du troupeau, la nomme ; sinon elle est comparée au troupeau avec le modèle « ", run.model.name,
+            " ». Reconnue sûrement (score au-dessus du threshold, avec la marge, et déjà vue sous cet angle) : ses meilleures vues s'ajoutent à ses photos. Sinon elle attend dans « À identifier » que vous disiez qui c'est. Mal vue : elle est laissée de côté.",
+            h("br"), h("br"), "Une même vache vue dans plusieurs fichiers n'attend qu'une fois. Une vidéo est lue sur toute sa longueur : jusqu'à 3 images par seconde, la plus nette de chaque instant (60 au plus). Filmez lentement, bien éclairé, en pleine résolution.")),
         run.done ? button("Fermer", () => { lastCensus = null; view.update(); }, "plain small") : slots.stage),
       run.error ? h("p", { class: "notice error", role: "alert" }, run.error) : null,
       run.done && run.pending.length && lastCensus === run
@@ -446,12 +567,10 @@ function listView(root) {
       run.done ? null : h("p", { class: "caption" }, TOUCH
         ? "Gardez cette page ouverte et l'écran allumé jusqu'à la fin : verrouiller le téléphone ou changer d'application interrompt l'envoi."
         : "Gardez cette page ouverte jusqu'à la fin de l'analyse."),
-      run.done && created.length && store.cows.some((cow) => cow.unnamed)
-        ? button("Numéroter les nouvelles vaches", () => {
-          herdFilter = "pending";
-          setQuery("");
-          directory.focus({ preventScroll: true });
-          directory.scrollIntoView({ block: "start" });
+      run.done && waiting.size && pending?.length
+        ? button(`Identifier ${waiting.size === 1 ? "la vache" : `les ${waiting.size} vaches`}`, () => {
+          queue.focus({ preventScroll: true });
+          queue.scrollIntoView({ block: "start", behavior: "smooth" });
         })
         : null,
       run.unreadable.map((item) => h("p", { class: "caption" }, `${item.file} : ${item.message}`)),
@@ -464,18 +583,18 @@ function listView(root) {
 
   function censusCow(item) {
     const current = store.cows.find((cow) => cow.id === item.cow_id);
-    const detail = item.action === "created"
-      ? `Nouvelle · ${plural(item.added, "photo", "photos")}`
-      : item.action === "known"
-        ? `Reconnue ${score(item.score)} · ${item.added ? `+${plural(item.added, "photo", "photos")}` : "déjà à jour"}`
-        : `${item.reason}${item.match ? ` · proche de ${item.match} (${score(item.score)})` : ""}`;
+    const photos = item.added ? `+${plural(item.added, "photo", "photos")}` : "déjà à jour";
+    const detail = {
+      known: `Reconnue ${score(item.score)} · ${photos}`,
+      tag: `Boucle lue · ${photos}`,
+      queued: `À identifier · ${item.reason}`,
+    }[item.action] ?? `${item.reason}${item.match ? ` · proche de ${item.match} (${score(item.score)})` : ""}`;
     const tag = current ? "a" : "div";
     return h(tag, { class: `census-cow ${item.action}`, href: current ? `#/herd/${current.id}` : null, title: item.file },
       item.preview ? h("img", { src: `data:image/jpeg;base64,${item.preview}`, alt: "" }) : h("span", { class: "census-thumb" }),
-      h("strong", {}, item.action === "skipped" ? "Ignorée" : current ? cowLabel(current) : item.name),
+      h("strong", {}, item.action === "skipped" ? "Mal vue" : item.action === "queued" ? "À identifier" : current ? cowLabel(current) : item.name),
       h("span", { class: "caption" }, detail));
   }
-
   function numberForm(cow) {
     const input = cowNumberInput({ required: true, enterKeyHint: "done", "aria-label": `Numéro de ${cowLabel(cow)}` });
     const save = h("button", { class: "button primary small", type: "submit" }, "Valider");
@@ -519,6 +638,7 @@ function listView(root) {
       ? `${plural(store.cows.length, "vache", "vaches")} · ${plural(photos, "photo", "photos")}`
       : "Votre troupeau est vide.";
     renderReport();
+    renderMissions();
     renderHealth();
     renderCows();
   }
@@ -552,8 +672,12 @@ function listView(root) {
     render();
   });
   view.update();
-  if (store.cows.length) renderCows();
+  if (store.cows.length) {
+    renderMissions();
+    renderCows();
+  }
   loadModels();
+  loadQueue();
   refresh("cows").catch((error) => toast(error.message, "error")).finally(() => initial.remove());
   return () => {
     unsubscribe();
@@ -631,10 +755,13 @@ function cowView(root, cowId) {
     renderPhotos();
   }, "secondary small");
   const photoHead = h("div", { class: "row between photo-head", hidden: true }, h("h2", {}, "Photos"), manage);
+  // What her photos cover (days, sides) and what to film next.
+  const coverage = h("section", { class: "coverage", "aria-label": "Couverture de ses photos" });
   root.append(
     h("a", { class: "back", href: "#/herd" }, "‹ Troupeau"),
     h("header", { class: "hero" }, h("div", {}, title, lead),
       h("div", { class: "hero-actions" }, button("Ajouter des photos ou une vidéo", () => picker.click()), editNumber, mergeButton, remove, picker)),
+    coverage,
     editTag, merge, profile, status, photoHead, grid,
   );
   dropTarget(root, add);
@@ -722,7 +849,32 @@ function cowView(root, cowId) {
       : TOUCH
         ? "Ajoutez des photos ou de courtes vidéos depuis l'appareil photo ou la photothèque."
         : "Déposez des photos ou de courtes vidéos n'importe où sur cette page."} Les vidéos ajoutent environ une image par seconde (30 au maximum).`;
+    renderCoverage();
     renderPhotos();
+  }
+
+  function renderCoverage() {
+    if (!cow.missions) return put(coverage);
+    put(coverage,
+      h("p", { class: "coverage-line" },
+        h("span", {}, plural(cow.days, "jour de photos", "jours de photos")),
+        h("span", {}, `${cow.views.head} de face`), h("span", {}, `${cow.views.flank} de côté`),
+        cow.set_aside ? h("span", {}, plural(cow.set_aside, "mise de côté", "mises de côté")) : null),
+      cow.missions.length
+        ? h("ul", { class: "mission-list" }, cow.missions.map((key) => h("li", {},
+          h("span", { class: `chip mission ${key}` }, MISSIONS[key][0]), h("span", {}, MISSIONS[key][1]))))
+        : h("p", { class: "caption" }, "Ses photos couvrent plusieurs jours, de face et de côté : rien de plus à filmer pour l'instant."));
+  }
+
+  async function keepPhoto(photo, control) {
+    await busy(control, async () => {
+      await api(`/photos/${photo.id}/keep`, { method: "POST" });
+      photo.set_aside = false;
+      cow = await api(`/cows/${cowId}`);
+      render();
+      toast("Photo gardée : elle compte de nouveau pour sa reconnaissance.");
+      refresh("cows").catch(() => {});
+    });
   }
 
   function renderPhotos() {
@@ -735,13 +887,18 @@ function cowView(root, cowId) {
     put(grid, ...photos.map((photo) => {
       const suspect = suspicious.get(photo.id);
       const near = suspect && store.cows.find((item) => item.id === suspect.closest);
-      const tile = h("figure", { class: suspect ? "photo suspect" : "photo" },
-        h("a", { href: photoUrl(photo.id, false), target: "_blank", rel: "noopener" },
+      const aside = photo.set_aside;
+      const keep = aside ? button("Garder", () => keepPhoto(photo, keep), "secondary small") : null;
+      const tile = h("figure", { class: aside ? "photo set-aside" : suspect ? "photo suspect" : "photo" },
+        h("a", { href: photoUrl(photo.id, false), target: "_blank", rel: "noopener", title: photo.source },
           h("img", { src: photoUrl(photo.id), alt: photo.source, loading: "lazy", decoding: "async" })),
         h("figcaption", suspect ? {
           title: `Détonne parmi ses photos : ${score(suspect.fit)} de similarité moyenne, contre ${score(suspect.usual)} d'habitude · ${photo.source}`,
-        } : {}, suspect ? `À vérifier${near ? ` · proche de ${cowLabel(near)}` : ""}` : photo.source));
-      if (TOUCH && !managing && !suspect) return tile;
+        } : { title: photo.source },
+        aside ? "Mise de côté : ne lui ressemble pas"
+          : suspect ? `À vérifier${near ? ` · proche de ${cowLabel(near)}` : ""}` : photoCaption(photo)),
+        keep);
+      if (TOUCH && !managing && !suspect && !aside) return tile;
       const move = h("select", {
         class: "photo-move", title: "Déplacer vers une autre vache", "aria-label": "Déplacer vers une autre vache",
         onChange: () => { if (move.value) movePhoto(photo, tile, move.value); },

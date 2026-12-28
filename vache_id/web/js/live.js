@@ -1,8 +1,8 @@
 import {
-  DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, busy, button, cowColor, date, decide, empty, h, ndjson, photoUrl,
+  DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, busy, button, buzz, cowColor, date, decide, empty, h, ndjson, photoUrl,
   localTools, progress, put, refresh, reveal, score, segmented, store, tip, toast, waiting } from "./core.js";
 import { COMPUTE_KEY, DEVICE_LABEL, HERE, openLocal, preferredCompute, release } from "./ondevice.js";
-import { cowProfileSummary } from "./cow-profile.js";
+import { activeMilkExclusions, milkStatus } from "./cow-profile.js";
 
 // Frames are shrunk before upload: plenty for the detector, light on Wi-Fi.
 const MAX_SIDE = 720;
@@ -39,6 +39,8 @@ export default function liveView(root, modelParam, onCapture) {
     kept: null,
     // Where frames are analyzed: "device" (this phone, see ondevice.js) or "server". WebGPU makes the phone fast.
     compute: preferredCompute(), local: null,
+    // Cows already announced by a buzz.
+    buzzed: new Set(),
   };
   const video = h("video", { playsInline: true, muted: true, autoplay: true, onLoadeddata: () => renderControls() });
   video.setAttribute("playsinline", "");
@@ -49,16 +51,23 @@ export default function liveView(root, modelParam, onCapture) {
   const badge = h("div", { class: "live-badge" });
   const hint = h("div", { class: "live-hint", role: "status" });
   const cover = h("div", { class: "live-cover" });
-  const stage = h("div", { class: "live-stage idle" }, video, boxes, badge, hint, cover);
-  const toolbar = h("div", { class: "toolbar card live-toolbar" });
+  const flip = h("button", { type: "button", class: "live-flip", "aria-label": "Changer de caméra", hidden: !TOUCH,
+    onClick: () => {
+      state.facing = state.facing === "environment" ? "user" : "environment";
+      if (state.running) { stop(); start(); }
+    } }, flipIcon());
+  const stage = h("div", { class: "live-stage idle" }, video, boxes, badge, flip, hint, cover);
+  // The answer for the cow in front of the camera, big enough to read at arm's length: her number and her milk.
+  const answer = h("div", { class: "barn-answer", "aria-live": "polite", hidden: true });
+  const toolbar = h("details", { class: "card expert live-toolbar", hidden: true });
   const controls = h("div", { class: "row" });
   const rate = h("span", { class: "caption live-rate" });
   const footer = h("div", { class: "row between live-controls" }, controls, rate);
   const list = h("div", { class: "live-cows" });
-  // Shows up with the camera, and keeps the cows seen once it stops.
+  // Shows up once several cows were seen, and keeps them once the camera stops.
   const seen = h("section", { class: "card", hidden: true },
     h("div", { class: "card-head" }, h("h2", {}, "Vaches en vue",
-      tip("Chaque vache repérée est suivie d'une image à l'autre ; ses embeddings sont moyennés au fil des images, en ignorant les vues médiocres (coupée par le bord, trop petite ou mal détectée), donc sa reconnaissance se stabilise en la filmant quelques secondes. Le score est celui de la photo du troupeau la plus proche.           Les cadres arrivent avec un léger retard : le temps d'analyser l'image, sur ", HERE, " ou sur le serveur (voir Calcul)."))),
+      tip("Chaque vache repérée est suivie d'une image à l'autre ; ses embeddings sont moyennés au fil des images, en ignorant les vues médiocres (coupée par le bord, trop petite ou mal détectée), donc sa reconnaissance se stabilise en la filmant quelques secondes. Le score est la moyenne de ses deux photos du troupeau les plus proches.           Les cadres arrivent avec un léger retard : le temps d'analyser l'image, sur ", HERE, " ou sur le serveur."))),
     list);
   const initial = h("div", { class: "card loading-card", role: "status" }, waiting("Chargement des modèles…"));
   const content = h("div", {}, initial);
@@ -67,7 +76,7 @@ export default function liveView(root, modelParam, onCapture) {
 
   const model = () => store.modelOptions.find((item) => item.id === state.modelId);
   const threshold = () => model()?.threshold ?? FALLBACK_THRESHOLD;
-  const outcome = (cow) => decide(cow.matches, threshold(), DEFAULT_MARGIN);
+  const outcome = (cow) => decide(cow.matches, threshold(), DEFAULT_MARGIN, cow.view);
 
   function label(cow) {
     const result = outcome(cow);
@@ -75,8 +84,19 @@ export default function liveView(root, modelParam, onCapture) {
     return result === "unsure" ? `Incertaine · ${cow.matches[0].name} ?` : "Inconnue";
   }
 
+  function flipIcon() {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    svg.innerHTML = '<path d="M3 8.5A2.5 2.5 0 0 1 5.5 6h1.8l1.4-2h6.6l1.4 2h1.8A2.5 2.5 0 0 1 21 8.5v8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5z"/><path d="M15.4 11.6a3.5 3.5 0 0 0-6.2-1.7M8.6 13.4a3.5 3.5 0 0 0 6.2 1.7"/><path d="M9.1 8.2v1.9H11M14.9 16.8v-1.9H13"/>';
+    return svg;
+  }
+
   function renderToolbar() {
     const current = model();
+    // Model and compute are expert settings, for the PC running Vache ID; elsewhere the default model runs where it can.
+    toolbar.hidden = !localTools();
+    if (toolbar.hidden) return;
     const select = h("select", {
       onChange: () => {
         state.modelId = select.value;
@@ -85,28 +105,25 @@ export default function liveView(root, modelParam, onCapture) {
       },
     }, store.modelOptions.map((item) => h("option", { value: item.id, selected: item.id === state.modelId }, item.name)));
     put(toolbar,
-      h("label", { class: "field grow live-model" },
-        h("span", { class: "field-label" }, "Modèle",
-          tip("Le réseau qui reconnaît les vaches. Le direct utilise son threshold enregistré et une marge de ",
-            DEFAULT_MARGIN.toFixed(2), " : une vache n'est nommée que si son score atteint le threshold et devance la deuxième d'au moins la marge. Changer de modèle remet le suivi à zéro."),
-          h("span", { class: "muted" }, ` · threshold ${threshold().toFixed(2)}${current?.threshold != null ? "" : " (par défaut)"}`)),
-        select),
-      h("div", { class: "field" },
-        h("span", { class: "field-label" }, "Calcul",
-          tip(`Sur ${HERE} : la détection, les embeddings, le suivi et la reconnaissance tournent ici même (la détection sur le CPU, les embeddings sur WebGPU si disponible), sans rien envoyer pendant le direct. `,
-            "Le serveur ne fournit que le modèle et les embeddings du troupeau ; le modèle (environ 40 à 90 Mo) est téléchargé une seule fois puis gardé en cache. ",
-            "Sur le serveur : chaque image est envoyée à l'ordinateur, qui l'analyse. Si le calcul local échoue, le direct bascule tout seul sur le serveur.")),
-        segmented([{ value: "device", label: DEVICE_LABEL }, { value: "server", label: "Serveur" }],
-          state.compute, (value) => {
-            state.compute = value;
-            localStorage.setItem(COMPUTE_KEY, value);
-            if (state.running) reset();
-          })),
-      TOUCH ? h("div", { class: "field" }, h("span", { class: "field-label" }, "Caméra"),
-        segmented([{ value: "environment", label: "Arrière" }, { value: "user", label: "Avant" }], state.facing, (value) => {
-          state.facing = value;
-          if (state.running) { stop(); start(); }
-        })) : null);
+      h("summary", {}, "Réglages experts", h("span", { class: "caption" }, " · modèle, calcul")),
+      h("div", { class: "toolbar" },
+        h("label", { class: "field grow live-model" },
+          h("span", { class: "field-label" }, "Modèle",
+            tip("Le réseau qui reconnaît les vaches. Le direct utilise son threshold enregistré et une marge de ",
+              DEFAULT_MARGIN.toFixed(2), " : une vache n'est nommée que si son score atteint le threshold, devance la deuxième d'au moins la marge et si le troupeau l'a déjà vue sous cet angle. Changer de modèle remet le suivi à zéro."),
+            h("span", { class: "muted" }, ` · threshold ${threshold().toFixed(2)}${current?.threshold != null ? "" : " (par défaut)"}`)),
+          select),
+        h("div", { class: "field" },
+          h("span", { class: "field-label" }, "Calcul",
+            tip(`Sur ${HERE} : la détection, les embeddings, le suivi et la reconnaissance tournent ici même (la détection sur le CPU, les embeddings sur WebGPU si disponible), sans rien envoyer pendant le direct. `,
+              "Le serveur ne fournit que le modèle et les embeddings du troupeau ; le modèle (environ 40 à 90 Mo) est téléchargé une seule fois puis gardé en cache. ",
+              "Sur le serveur : chaque image est envoyée à l'ordinateur, qui l'analyse. Si le calcul local échoue, le direct bascule tout seul sur le serveur.")),
+          segmented([{ value: "device", label: DEVICE_LABEL }, { value: "server", label: "Serveur" }],
+            state.compute, (value) => {
+              state.compute = value;
+              localStorage.setItem(COMPUTE_KEY, value);
+              if (state.running) reset();
+            }))));
   }
 
   function renderControls() {
@@ -182,10 +199,8 @@ export default function liveView(root, modelParam, onCapture) {
   }
 
   function renderList() {
-    reveal(seen, state.running || state.tracks.size > 0);
-    if (!state.tracks.size) {
-      return put(list, h("p", { class: "muted" }, "Aucune vache repérée pour l'instant. Approchez-vous ou cadrez une vache entière."));
-    }
+    reveal(seen, state.tracks.size > 1);
+    if (!state.tracks.size) return put(list);
     const rows = [...state.tracks.values()]
       .sort((a, b) => Number(state.visible.has(b.cow.track)) - Number(state.visible.has(a.cow.track)) || b.last - a.last)
       .slice(0, LISTED);
@@ -197,6 +212,7 @@ export default function liveView(root, modelParam, onCapture) {
         const visible = state.visible.has(cow.track);
         const best = cow.matches[0];
         const result = outcome(cow);
+        const known = result === "known" ? store.cows.find((item) => item.id === best.cow_id) : null;
         return h("div", { class: `live-cow ${result}${visible ? "" : " away"}` },
           h("i", { style: { background: cowColor(cow.track) } }),
           // Offline, a thumbnail never shown before is not on the phone.
@@ -207,8 +223,38 @@ export default function liveView(root, modelParam, onCapture) {
             h("span", { class: "caption" },
               `Vache ${cow.track} · ${score(best?.score)} · ${cow.frames} ${cow.frames === 1 ? "image" : "images"}`,
               visible ? (cow.weakness ? ` · ${cow.weakness}` : "") : " · hors champ"),
-            result === "known" ? cowProfileSummary(best.cow_id, { compact: true }) : null));
+            known ? milkStatus(known) : null));
       }));
+  }
+
+  // The cow in front of the camera: a named one first (the biggest), else the biggest cow in view. A named cow
+  // buzzes once (longer when her milk must stay out of the tank).
+  function renderAnswer(cows) {
+    const area = ({ box }) => (box[2] - box[0]) * (box[3] - box[1]);
+    const main = cows.filter((cow) => cow.detected || store.status?.detection === false)
+      .sort((a, b) => Number(outcome(b) === "known") - Number(outcome(a) === "known") || area(b) - area(a))[0];
+    answer.hidden = !main;
+    if (!main) return;
+    const result = outcome(main);
+    const best = main.matches[0];
+    if (result !== "known") {
+      answer.className = "barn-answer";
+      return put(answer,
+        h("div", { class: "barn-name" }, h("strong", {}, result === "unsure" ? "À confirmer" : "Inconnue"),
+          result === "unsure" ? h("span", {}, `${best.name} ?`) : null),
+        h("p", { class: "caption" }, "Prenez une photo pour dire qui c'est : elle sera mieux reconnue ensuite."));
+    }
+    const cow = store.cows.find((item) => item.id === best.cow_id);
+    const alert = Boolean(cow && activeMilkExclusions(cow).length);
+    if (!state.buzzed.has(main.track)) {
+      state.buzzed.add(main.track);
+      buzz(alert);
+    }
+    answer.className = `barn-answer known${alert ? " alert" : ""}`;
+    put(answer,
+      h("div", { class: "barn-name" }, h("strong", {}, cow?.number ?? best.name), cow?.name ? h("span", {}, cow.name) : null),
+      cow ? milkStatus(cow, { large: true }) : null,
+      h("a", { class: "barn-link", href: `#/herd/${best.cow_id}` }, "Fiche ›"));
   }
 
   // What to do so the cows in view can be recognized: the weaknesses come from detection.weakness() (or ondevice.js).
@@ -231,6 +277,7 @@ export default function liveView(root, modelParam, onCapture) {
     for (const cow of result.cows) state.tracks.set(cow.track, { cow, last: result.index });
     renderBoxes(result.cows);
     renderBadge();
+    renderAnswer(result.cows);
     renderList();
     hint.textContent = advice(result.cows) ?? "";
   }
@@ -238,8 +285,10 @@ export default function liveView(root, modelParam, onCapture) {
   function clearTracks() {
     state.tracks.clear();
     state.visible.clear();
+    state.buzzed.clear();
     state.missed = 0;
     hint.textContent = "";
+    answer.hidden = true;
     renderBoxes([]);
     renderList();
   }
@@ -438,6 +487,7 @@ export default function liveView(root, modelParam, onCapture) {
     closeSession();
     state.local = null;
     state.visible.clear();
+    answer.hidden = true;
     renderBoxes([]);
     setBadge();
     renderControls();
@@ -490,9 +540,11 @@ export default function liveView(root, modelParam, onCapture) {
     renderControls();
     renderList();
     put(content,
-      toolbar,
-      h("section", { class: "card live-card" }, stage, footer),
-      seen);
+      h("section", { class: "card live-card" }, stage, answer, footer),
+      seen,
+      toolbar);
+    // On a phone, Identifier opens straight on the camera.
+    if (TOUCH && !state.running && !state.error) start();
   }
 
   document.addEventListener("visibilitychange", onVisibility);

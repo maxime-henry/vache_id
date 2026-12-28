@@ -1,7 +1,8 @@
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
@@ -9,6 +10,7 @@ import onnxruntime as ort
 import torch
 from PIL import Image
 
+from vache_id.census import view_of
 from vache_id.detection import RUN_OPTIONS, Detection, Detector, main_box, onnx_session
 from vache_id.library import Library
 from vache_id.networks import IMAGE_SIZE, ReIDNet, eval_transform, load_checkpoint
@@ -30,9 +32,19 @@ class Gallery:
     cow_ids: np.ndarray
     fingerprints: np.ndarray
     vectors: np.ndarray
+    # Which side of the cow each photo shows ("head" or "flank", see census.view_of).
+    views: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=object))
 
     def __len__(self) -> int:
         return len(self.photo_ids)
+
+    @cached_property
+    def seen_from(self) -> dict[int, list[str]]:
+        """The sides each cow has herd photos of."""
+        seen: dict[int, set[str]] = {}
+        for cow, view in zip(self.cow_ids.tolist(), self.views.tolist()):
+            seen.setdefault(cow, set()).add(view)
+        return {cow: sorted(views) for cow, views in seen.items()}
 
 
 @torch.inference_mode()
@@ -131,8 +143,9 @@ class Engine:
                 self.library.set_box(photo["id"], main_box(self.detect(image)))
                 yield done, len(pending)
 
-    def index(self, model_id: str) -> Generator[tuple[str, int, int], None, Gallery]:
-        """Locate cows and embed herd photos that are not cached yet, yielding (phase, done, total) along the way."""
+    def index(self, model_id: str, everything: bool = False) -> Generator[tuple[str, int, int], None, Gallery]:
+        """Locate cows and embed herd photos that are not cached yet, yielding (phase, done, total) along the way.
+        The gallery leaves out set-aside photos (see Library.set_aside), unless `everything`."""
         for done, total in self.locate():
             yield "locating", done, total
         photos = self.library.photos()
@@ -151,11 +164,18 @@ class Engine:
                 self.library.store_embeddings(model_id, items)
                 cached.update(items)
             yield "indexing", min(start + BATCH_SIZE, len(missing)), len(missing)
-        photos = [photo for photo in photos if photo["id"] in cached]
+        photos = [photo for photo in photos if photo["id"] in cached and (everything or not photo["set_aside"])]
         dim = next(iter(cached.values())).shape[0] if cached else 0
         return Gallery(
             photo_ids=np.array([photo["id"] for photo in photos], dtype=np.int64),
             cow_ids=np.array([photo["cow_id"] for photo in photos], dtype=np.int64),
             fingerprints=np.array([photo["fingerprint"] for photo in photos], dtype=object),
             vectors=np.stack([cached[photo["id"]] for photo in photos]) if photos else np.empty((0, dim), np.float32),
+            views=np.array([photo_view(photo) for photo in photos], dtype=object),
         )
+
+
+def photo_view(photo: dict) -> str:
+    """Which side of her cow a herd photo shows, from the box of the cow (or the whole photo)."""
+    box = photo["box"]
+    return view_of(box[2] - box[0], box[3] - box[1]) if box else view_of(photo["width"], photo["height"])

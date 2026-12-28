@@ -20,7 +20,7 @@ from PIL import Image
 from vache_id.census import FALLBACK_THRESHOLD, MARGIN, decide
 from vache_id.detection import SERVER_PROPOSALS, Detector, weakness
 from vache_id.engine import Engine, Gallery, default_device
-from vache_id.evaluation import TARGET_FALSE_ACCEPTS, wilson
+from vache_id.evaluation import TARGET_FALSE_ACCEPTS, rank_cows, wilson
 from vache_id.library import Library
 from vache_id.media import PHOTO_TYPES, VIDEO_TYPES, fingerprint, read_media
 from vache_id.ondevice import OnDevice
@@ -67,14 +67,10 @@ def load_queries(folder: Path, engine: Engine, names: dict[str, int]) -> tuple[l
 
 
 def ranking(vector: np.ndarray, gallery: Gallery, excluded: np.ndarray) -> list[dict]:
-    """Every herd cow with the score of its most similar photo, best first (as recognition ranks them)."""
+    """Every herd cow with her score, best first (as recognition ranks them)."""
     similarities = gallery.vectors @ vector
     similarities[excluded] = -np.inf
-    best: dict[int, float] = {}
-    for cow_id, score in zip(gallery.cow_ids.tolist(), similarities.tolist()):
-        if np.isfinite(score) and score > best.get(cow_id, -np.inf):
-            best[cow_id] = score
-    return [{"cow_id": cow_id, "score": score} for cow_id, score in sorted(best.items(), key=lambda item: -item[1])]
+    return [{"cow_id": cow_id, "score": score} for cow_id, score, _ in rank_cows(similarities, gallery.cow_ids)]
 
 
 def outcomes(rows: list[dict], threshold: float, margin: float) -> dict:

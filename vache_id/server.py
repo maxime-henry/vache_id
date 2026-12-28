@@ -12,10 +12,10 @@ import tempfile
 import threading
 import time
 from base64 import b64encode
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime
 from html import escape
 from io import BytesIO
 from ipaddress import ip_address
@@ -36,17 +36,19 @@ from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from vache_id import detection as cow_detection
-from vache_id.census import FALLBACK_THRESHOLD, NEW_COW_VIEWS, Views, decide, view_flaw
+from vache_id import eartags
+from vache_id.census import FALLBACK_THRESHOLD, FLANK_ASPECT, MARGIN, NEW_COW_VIEWS, Views, decide, view_flaw
 from vache_id.detection import SERVER_PROPOSALS, Detection, Detector, animal_labels, main_box, weakness
 from vache_id.engine import Engine, Gallery, default_device
-from vache_id.evaluation import group_of, herd_health, herd_report, summary
+from vache_id.evaluation import (TOP_PHOTOS, group_of, herd_health, herd_report, mixed_views, rank_cows,
+                                 summary)
 from vache_id.library import Library, LibraryError
 from vache_id.media import (MAX_SIDE, PHOTO_TYPES, VIDEO_TYPES, fingerprint, normalize, read_media, read_originals,
                             shrink)
 from vache_id.networks import BACKBONES, DROPOUT, EMBED_DIM, IMAGE_SIZE, ReIDNet, save_checkpoint
 from vache_id.ondevice import FORMAT, RUNTIME_FILES, RUNTIME_VERSION, OnDevice
 from vache_id.tls import self_signed
-from vache_id.tracking import JUMP, MAX_GAP, SPLIT_MARGIN, STEADY_STEPS, TRACK_IOU, Track, Tracker
+from vache_id.tracking import JUMP, MAX_GAP, SPLIT_MARGIN, STEADY_STEPS, TRACK_IOU, TRACK_SIMILARITY, Track, Tracker
 from vache_id.training import ACTIVE, Job, TrainingSettings, describe_split, prepare_split, run, steps_per_epoch
 
 logger = logging.getLogger(__name__)
@@ -58,8 +60,10 @@ MAX_SPOOLED_BYTES = 2 * 1024 * 1024 * 1024
 ENROLL_FRAMES = 30
 RECOGNITION_FRAMES = 20
 TOP_MATCHES = 5
+# Herd cows offered when the operator is asked which cow she is.
+CANDIDATES = 3
+VIEW_NAMES = {"head": "de face", "flank": "de côté"}
 FRAME_PREVIEW = 640
-DEFAULT_TRACK_SIMILARITY = 0.8
 MEDIA_ERRORS = (ValueError, OSError, cv2.error, Image.DecompressionBombError)
 # Live camera: frames arrive back to back (about 1 to 5 per second), so a cow may be missed for a few frames.
 LIVE_MAX_GAP = 5
@@ -74,6 +78,16 @@ CAPTURE_IDLE_SECONDS = 1800
 CENSUS_FRAMES = 60
 CENSUS_PER_SECOND = 3
 CENSUS_PREVIEW = 240
+# Views of one cow sent by a phone that identified her itself.
+CONFIRMED_VIEWS = 6
+# The default model's threshold is recalibrated on the herd after each change (this many seconds after the last one),
+# once this many herd photos can be checked against photos of other days, of at least this many cows. Fewer would
+# give a threshold more random than the one in place.
+CALIBRATION_DELAY = 5
+CALIBRATION_QUERIES = 20
+CALIBRATION_COWS = 3
+# Retraining is suggested once this many photos were confirmed since the default model was made.
+RETRAIN_PHOTOS = 30
 SESSION_COOKIE = "vache_id_session"
 SESSION_SECONDS = 365 * 24 * 3600
 # Reachable without signing in: the login page, what the home-screen install needs, and the offline page
@@ -111,9 +125,18 @@ class MergeIn(BaseModel):
 
 
 class ViewsIn(BaseModel):
-    """Save the good views of one cow followed in a capture: to `cow_id`, or to a new unnamed cow when None."""
+    """Save the good views of one cow followed in a capture: to `cow_id`, else to the cow with tag `number` (created
+    when new), else to a new cow without number."""
     track: int
     cow_id: int | None = None
+    number: str | None = Field(None, min_length=1, max_length=80)
+
+
+class AnswerIn(BaseModel):
+    """Which cow a queued cow is (see ViewsIn), keeping only the views listed in `keep` when given."""
+    cow_id: int | None = None
+    number: str | None = Field(None, min_length=1, max_length=80)
+    keep: list[int] | None = None
 
 
 class PhotoPatch(BaseModel):
@@ -127,7 +150,9 @@ class ModelIn(BaseModel):
 
 class ModelPatch(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=80)
+    # A threshold set by hand stays until `auto_threshold` hands it back to the automatic calibration.
     threshold: float | None = Field(None, ge=-1, le=1)
+    auto_threshold: Literal[True] | None = None
     default: Literal[True] | None = None
 
 
@@ -213,21 +238,14 @@ def _projection(vectors: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
 
 
 def _matches(vector: np.ndarray, gallery: Gallery, excluded: np.ndarray, names: dict[int, str]) -> list[dict]:
+    """The closest herd cows, scored as evaluation.best_per_cow scores them, with the sides each has photos of."""
     if not len(gallery):
         return []
     similarities = gallery.vectors @ vector
     similarities[excluded] = -np.inf
-    matches, seen = [], set()
-    for index in np.argsort(-similarities):
-        if not np.isfinite(similarities[index]) or len(matches) == TOP_MATCHES:
-            break
-        cow_id = int(gallery.cow_ids[index])
-        if cow_id not in seen:
-            seen.add(cow_id)
-            matches.append({"cow_id": cow_id, "name": names.get(cow_id, "?"),
-                            "score": round(float(similarities[index]), 4),
-                            "photo_id": int(gallery.photo_ids[index]), "row": int(index)})
-    return matches
+    return [{"cow_id": cow_id, "name": names.get(cow_id, "?"), "score": round(score, 4),
+             "photo_id": int(gallery.photo_ids[row]), "row": row, "views": gallery.seen_from.get(cow_id, [])}
+            for cow_id, score, row in rank_cows(similarities, gallery.cow_ids)[:TOP_MATCHES]]
 
 
 def _floats(values: np.ndarray) -> list:
@@ -312,14 +330,57 @@ def _loopback(host: str | None) -> bool:
         return False
 
 
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+class Debounced:
+    """Runs `task` in the background `delay` seconds after the latest `schedule()`, one run at a time: a burst of
+    changes (a census, answers given one after the other) costs one run."""
+
+    def __init__(self, task: Callable[[], object], delay: float):
+        self.task = task
+        self.delay = delay
+        self._lock = threading.Lock()
+        self._due: float | None = None
+        self._running = False
+
+    def schedule(self) -> None:
+        with self._lock:
+            self._due = time.monotonic() + self.delay
+            if self._running:
+                return
+            self._running = True
+        threading.Thread(target=self._loop, name="debounced", daemon=True).start()
+
+    def _loop(self) -> None:
+        while True:
+            with self._lock:
+                if self._due is None:
+                    self._running = False
+                    return
+                wait = self._due - time.monotonic()
+                if wait <= 0:
+                    self._due = None
+            if wait > 0:
+                time.sleep(min(wait, 1.0))
+                continue
+            try:
+                self.task()
+            except Exception:
+                logger.exception("Background task failed")
+
+
 def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | None = None,
-               password: str | None = None, wake_url: str | None = None, deployed: bool = False) -> FastAPI:
+               password: str | None = None, wake_url: str | None = None, deployed: bool = False,
+               tag_reader: object = None, calibrate: bool | None = None) -> FastAPI:
     """`detector` finds the cows in each image; without pretrained weights none is used and images stay whole.
 
     With a `password`, every page and API call needs signing in first at /login.
     `wake_url` is the wake page (deploy/wake) that the offline page calls to start a switched-off server.
     Model management and training are loopback-only, and never available in a deployment.
-    With pretrained weights, the models are exported for ONNX Runtime ahead of use (see `prepare`).
+    With pretrained weights, the models are exported for ONNX Runtime ahead of use (see `prepare`), ear tags are read
+    (`tag_reader`, an eartags.TagReader by default) and the herd is recalibrated after each change (`calibrate`).
     """
     library = Library(data_dir)
     device = default_device()
@@ -327,9 +388,71 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
     engine = Engine(library, device, detector or (
         Detector(device, lambda: ondevice.detector(SERVER_PROPOSALS)) if pretrained else None),
         exported=ondevice.model_path)
+    reader = tag_reader if tag_reader is not None else (
+        eartags.TagReader(ondevice.root / f"eartags-{eartags.VERSION}") if pretrained else None)
     jobs: dict[str, Job] = {}
     jobs_lock = threading.Lock()
     app = FastAPI(title="Vache ID")
+    calibration_lock = threading.Lock()
+
+    def herd_numbers() -> dict[str, int]:
+        return {cow["number"]: cow["id"] for cow in library.cows() if cow["number"]}
+
+    def recalibrate() -> dict | None:
+        """Set aside the census views that fit their cow far worse than her other views from the same clip (a
+        neighbour the track took for her), then calibrate the default model's threshold on photos of different days,
+        unless it was set by hand. Returns the calibration recorded in the model's metrics."""
+        model_id = library.preference("default_model")
+        if model_id is None:
+            return None
+        with calibration_lock:
+            steps = engine.index(model_id, everything=True)
+            while True:
+                try:
+                    next(steps)
+                except StopIteration as finished:
+                    gallery = finished.value
+                    break
+            photos = {photo["id"]: photo for photo in library.photos()}
+            library.set_aside(mixed_views(gallery.cow_ids, gallery.vectors, gallery.photo_ids,
+                                          np.array([group_of(photos[int(photo)]) for photo in gallery.photo_ids])))
+            photos = {photo["id"]: photo for photo in library.photos()}
+            active = np.array([not photos[int(photo)]["set_aside"] for photo in gallery.photo_ids], dtype=bool)
+            model = library.model(model_id)
+            learned = set(model["metrics"].get("training_photo_ids") or [])
+            ids, cows = gallery.photo_ids[active], gallery.cow_ids[active]
+            groups = np.array([group_of(photos[int(photo)]) for photo in ids])
+            queries = np.array([int(photo) not in learned for photo in ids], dtype=bool)
+            spread = {int(cow) for cow in np.unique(cows[queries]) if len(set(groups[cows == cow].tolist())) > 1}
+            report = None
+            if queries.any() and spread:
+                try:
+                    report = herd_report(cows, gallery.vectors[active], groups, queries)
+                except ValueError:
+                    report = None
+            enough = report is not None and report["queries"] >= CALIBRATION_QUERIES and len(spread) >= CALIBRATION_COWS
+            manual = (model["metrics"].get("calibration") or {}).get("source") == "manual"
+            calibration = {"source": "manual" if manual else "auto", "at": _now(),
+                           "queries": report["queries"] if report else 0, "cows": len(spread),
+                           "needed": {"queries": CALIBRATION_QUERIES, "cows": CALIBRATION_COWS},
+                           "set_aside": int((~active).sum()), "suggested": report["threshold"] if enough else None}
+            library.update_model(model_id, threshold=calibration["suggested"] if enough and not manual else None,
+                                 metrics={**model["metrics"], "calibration": calibration})
+            return calibration
+
+    calibrator = Debounced(recalibrate, CALIBRATION_DELAY)
+    changed = calibrator.schedule if (pretrained if calibrate is None else calibrate) else lambda: None
+    app.state.recalibrate = recalibrate
+
+    def retraining() -> dict | None:
+        """How many photos were confirmed since the default model was made, and whether to retrain it."""
+        model_id = library.preference("default_model")
+        if model_id is None:
+            return None
+        model = library.model(model_id)
+        new = library.confirmed_since(model["created_at"])
+        return {"model_id": model_id, "model": model["name"], "since": model["created_at"], "new_photos": new,
+                "needed": RETRAIN_PHOTOS, "ready": new >= RETRAIN_PHOTOS}
 
     def local_tools_available(request: Request) -> bool:
         return (not deployed and request.client is not None and _loopback(request.client.host)
@@ -358,6 +481,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
             threading.Thread(target=work, name=f"prepare-{model_id}", daemon=True).start()
 
     prepare(library.preference("default_model"))
+    changed()
 
     if password:
         session = hmac.new(password.encode(), b"vache-id session", hashlib.sha256).hexdigest()
@@ -436,6 +560,9 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
             "default_model": library.preference("default_model"),
             "local_tools": local,
             "training": job.snapshot() if job else None,
+            # Cows a census could not settle, waiting for the operator.
+            "pending": library.pending_count(),
+            "retraining": retraining() if local else None,
         }
 
     @app.get("/api/cows")
@@ -452,7 +579,10 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
 
     @app.patch("/api/cows/{cow_id}")
     def number_cow(cow_id: int, body: CowPatch) -> dict:
-        return library.number_cow(cow_id, body.number, body.merge)
+        cow = library.number_cow(cow_id, body.number, body.merge)
+        if cow["id"] != cow_id:
+            changed()
+        return cow
 
     @app.patch("/api/cows/{cow_id}/profile")
     def update_cow_profile(cow_id: int, body: CowProfilePatch) -> dict:
@@ -464,11 +594,14 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
 
     @app.post("/api/cows/{cow_id}/merge")
     def merge_cow(cow_id: int, body: MergeIn) -> dict:
-        return library.merge_cows(cow_id, body.into)
+        cow = library.merge_cows(cow_id, body.into)
+        changed()
+        return cow
 
     @app.delete("/api/cows/{cow_id}", status_code=204)
     def delete_cow(cow_id: int) -> Response:
         library.delete_cow(cow_id)
+        changed()
         return Response(status_code=204)
 
     @app.get("/api/cows/{cow_id}/photos")
@@ -484,7 +617,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                 for count, (seconds, image) in enumerate(frames, start=1):
                     source = filename if Path(filename).suffix.lower() in PHOTO_TYPES else f"{filename} · {seconds:.0f}s"
                     box = main_box(engine.detect(image)) if engine.detector else None
-                    photo = library.add_photo(cow_id, image, source, box)
+                    photo = library.add_photo(cow_id, image, source, box, "manual")
                     if photo is None:
                         duplicates += 1
                     else:
@@ -492,6 +625,9 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                     yield count
         except (*MEDIA_ERRORS, RuntimeError) as error:
             return {"file": filename, "added": added, "duplicates": duplicates, "error": str(error)}
+        finally:
+            if added:
+                changed()
         error = None if added or duplicates else "Aucune image lisible."
         return {"file": filename, "added": added, "duplicates": duplicates, "error": error}
 
@@ -543,11 +679,20 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
     @app.patch("/api/photos/{photo_id}", status_code=204)
     def move_photo(photo_id: int, body: PhotoPatch) -> Response:
         library.move_photo(photo_id, body.cow_id)
+        changed()
+        return Response(status_code=204)
+
+    @app.post("/api/photos/{photo_id}/keep", status_code=204)
+    def keep_photo(photo_id: int) -> Response:
+        """The operator checked a set-aside photo: it is her."""
+        library.keep_photo(photo_id)
+        changed()
         return Response(status_code=204)
 
     @app.delete("/api/photos/{photo_id}", status_code=204)
     def delete_photo(photo_id: int) -> Response:
         library.delete_photo(photo_id)
+        changed()
         return Response(status_code=204)
 
     @app.get("/api/photos/{photo_id}/image")
@@ -586,14 +731,23 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
         )
         if library.preference("default_model") is None:
             library.set_preference("default_model", model["id"])
+            changed()
         prepare(model["id"])
         return model_view(model)
 
     @local_tools.patch("/api/models/{model_id}")
     def update_model(model_id: str, body: ModelPatch) -> dict:
-        model = library.update_model(model_id, name=body.name, threshold=body.threshold)
+        metrics = None
+        if body.threshold is not None or body.auto_threshold:
+            metrics = library.model(model_id)["metrics"]
+            calibration = metrics.get("calibration") or {}
+            metrics = {**metrics, "calibration": {**calibration, "source": "manual" if body.threshold is not None
+                                                  else "auto", "at": _now()}}
+        model = library.update_model(model_id, name=body.name, threshold=body.threshold, metrics=metrics)
         if body.default:
             library.set_preference("default_model", model_id)
+        if body.default or body.auto_threshold:
+            changed()
         return model_view(model)
 
     @local_tools.delete("/api/models/{model_id}", status_code=204)
@@ -665,6 +819,23 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
             captures[capture.id] = capture
         return capture
 
+    def answer(cow_id: int | None, number: str | None, views: list[tuple[Image.Image, str]], origin: str) -> dict:
+        """Store the views of a cow the operator identified: to `cow_id`, else to the cow tagged `number` (made when
+        new), else to a new cow without number. "created" tells whether the cow was made for them."""
+        cow, created = library.cow_for(cow_id, number)
+        try:
+            result = library.enroll(cow["id"], views, origin)
+        except BaseException:
+            if created:
+                library.delete_cow(cow["id"])
+            raise
+        if created and not result["added"]:
+            library.delete_cow(cow["id"])
+            raise HTTPException(409, "Ces vues sont déjà dans le troupeau.")
+        if result["added"]:
+            changed()
+        return {**result, "created": created}
+
     @app.post("/api/captures/{capture_id}/save")
     def save_views(capture_id: str, body: ViewsIn) -> dict:
         with captures_lock:
@@ -676,12 +847,29 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
         if not views:
             raise HTTPException(400, "Aucune bonne vue de cette vache à ajouter (coupée, trop petite, mal détectée, "
                                      "sombre, floue ou mêlée à une autre vache).")
-        if body.cow_id is not None:
-            library.cow(body.cow_id)
-        result = library.enroll(body.cow_id, views)
-        if result["cow"] is None:
-            raise HTTPException(409, "Ces vues sont déjà dans le troupeau.")
-        return result
+        return answer(body.cow_id, body.number, views, "confirmed")
+
+    @app.post("/api/confirmations")
+    async def confirm_views(files: list[UploadFile], cow_id: int | None = Form(None), number: str | None = Form(None),
+                            source: str = Form("capture.jpg")) -> dict:
+        """Views of a cow the phone recognized by itself and the operator identified (web/js/ondevice.js): kept
+        like the views of a capture analyzed here, except crowding, which the phone already checked."""
+        views, flaws = [], []
+        for upload in files[:CONFIRMED_VIEWS]:
+            contents = await _read(upload, LIVE_FRAME_BYTES)
+            try:
+                with Image.open(BytesIO(contents)) as opened:
+                    image = normalize(opened)
+            except MEDIA_ERRORS as error:
+                raise HTTPException(400, "Image illisible.") from error
+            flaw = view_flaw(image, (0, 0, image.width, image.height), [])
+            if flaw:
+                flaws.append(flaw)
+            else:
+                views.append((image, source))
+        if not views:
+            raise HTTPException(400, f"Aucune bonne vue de cette vache à ajouter ({', '.join(sorted(set(flaws))) or 'aucune image'}).")
+        return {**answer(cow_id, number or None, views, "confirmed"), "rejected": len(flaws)}
 
     @app.post("/api/recognize")
     async def recognize(file: UploadFile, model_id: str = Form(...)) -> StreamingResponse:
@@ -709,7 +897,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                 yield _line({"type": "gallery", "photos": len(gallery), "cows": len(set(gallery.cow_ids.tolist())),
                              "points": points})
 
-                tracker = Tracker(model["threshold"] or DEFAULT_TRACK_SIMILARITY)
+                tracker = Tracker()
                 excluded = np.zeros(len(gallery), dtype=bool)
                 count = 0
                 with closing(read_originals(contents, suffix, RECOGNITION_FRAMES)) as frames:
@@ -729,7 +917,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                             best = clip_matches[0]["row"] if clip_matches else None
                             cows.append({
                                 "track": track.id, "frames": len(track.vectors), "good_frames": track.good_frames,
-                                "views": capture.views.count(track.id),
+                                "views": capture.views.count(track.id), "view": track.view,
                                 "box": _floats(np.array(sighting.box) / ([image.width, image.height] * 2)),
                                 "detected": detection is not None,
                                 "detection_score": detection.score if detection else None,
@@ -751,7 +939,11 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                         })
                 if not count:
                     raise ValueError("Aucune image n'a pu être lue dans ce fichier.")
-                # A cow never seen before joins the herd only with this many good views.
+                if reader is not None:
+                    herd = herd_numbers()
+                    for track in tracker.tracks:
+                        if images := capture.views.tag_images(track.id):
+                            yield _line({"type": "tags", "track": track.id, **eartags.read_cow(reader, images, herd)})
                 yield _line({"type": "done", "frames": count, "tracks": len(tracker.tracks),
                              "new_cow_views": min(NEW_COW_VIEWS, count)})
             except (LibraryError, *MEDIA_ERRORS, RuntimeError) as error:
@@ -760,46 +952,67 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
 
         return _streamed(stream(), folder)
 
-    def settle(track: Track, views: Views, needed: int, gallery: Gallery, names: dict[int, str],
-               threshold: float) -> tuple[dict, Gallery]:
-        """Save one cow followed during a census: its good views go to the herd cow it clearly is, or become a new
-        unnamed cow. Returns what happened and the gallery, which then includes the new cow so it is saved once."""
+    def queue(track: Track, views: list[tuple[bytes, str]], reason: str, tags: dict, threshold: float,
+              model_id: str, filename: str) -> tuple[int, bool]:
+        """Queue a cow for the operator, or add her views (JPEG, see Views.encoded) to the queued cow she clearly is
+        (the same stranger seen in another clip). Returns the queued cow and whether she was already queued."""
+        vector = track.embedding.astype(np.float32)
+        if queued := library.pending_vectors(model_id):
+            ids = list(queued)
+            scores = np.stack([queued[item] for item in ids]) @ vector
+            order = np.argsort(-scores)
+            if decide([{"score": float(scores[row])} for row in order], threshold) == "known":
+                library.extend_pending(ids[order[0]], views, tags["reads"], vector, model_id)
+                return ids[order[0]], True
+        item = library.add_pending(filename, views, reason=reason, reads=tags["reads"], model_id=model_id,
+                                   vector=vector)
+        return item["id"], False
+
+    def settle(track: Track, views: Views, needed: int, gallery: Gallery, names: dict[int, str], threshold: float,
+               herd: dict[str, int], model_id: str, filename: str) -> dict:
+        """Settle one cow followed during a census. Her good views go to the herd cow her ear tag names (the same
+        herd number read on several views), else to the herd cow she clearly is. Otherwise she waits in the
+        "À identifier" queue for the operator (once, however many clips show her), unless she was too poorly seen."""
         matches = _matches(track.embedding, gallery, np.zeros(len(gallery), dtype=bool), names)
-        outcome = decide(matches, threshold)
         images = views.images(track.id)
         cover = views.cover(track.id)
         best = matches[0] if matches else None
-        result = {"track": track.id, "frames": len(track.vectors), "views": len(images),
+        result = {"track": track.id, "frames": len(track.vectors), "views": len(images), "view": track.view,
                   "score": best["score"] if best else None, "match": best["name"] if best else None,
                   "preview": _preview(cover, None, CENSUS_PREVIEW) if cover else None,
-                  "action": "skipped", "cow_id": None, "name": None, "added": 0, "reason": None}
+                  "action": "skipped", "cow_id": None, "name": None, "added": 0, "reason": None, "tags": None,
+                  "pending_id": None}
         if not images:
             result["reason"] = ("aucune bonne vue (coupée par le bord, trop petite, mal détectée, sombre, floue ou "
                                 "mêlée à une autre vache)")
+            return result
+        tags = eartags.read_cow(reader, views.tag_images(track.id), herd)
+        result["tags"] = {key: tags[key] for key in ("cow_id", "conflict", "suggestions", "number")}
+        outcome = decide(matches, threshold, view=track.view)
+        named = tags["cow_id"] if tags["cow_id"] is not None else best["cow_id"] if outcome == "known" else None
+        if named is not None and not tags["conflict"]:
+            saved = library.enroll(named, images, "tag" if tags["cow_id"] is not None else "census")
+            result.update(action="tag" if tags["cow_id"] is not None else "known", cow_id=named,
+                          name=saved["cow"]["label"], added=saved["added"])
+            return result
+        if tags["conflict"]:
+            reason = f"plusieurs boucles lues : {' et '.join(tags['conflict'])}"
+        elif len(images) < needed:
+            result["reason"] = "trop peu de bonnes vues pour la proposer"
+            return result
+        elif outcome == "unsure" and len(matches) > 1 and matches[0]["score"] - matches[1]["score"] < MARGIN:
+            reason = f"hésite entre {matches[0]['name']} et {matches[1]['name']}"
         elif outcome == "unsure":
-            result["reason"] = f"hésite entre {matches[0]['name']} et {matches[1]['name']}"
-        elif outcome == "unknown" and len(images) < needed:
-            result["reason"] = "trop peu de bonnes vues pour créer une nouvelle vache"
+            reason = f"ressemble à {best['name']}, jamais vue {VIEW_NAMES[track.view]} dans le troupeau"
         else:
-            saved = library.enroll(best["cow_id"] if outcome == "known" else None, images)
-            cow = saved["cow"]
-            if cow is None:
-                result["reason"] = "déjà dans le troupeau"
-            else:
-                result.update(action="known" if outcome == "known" else "created", cow_id=cow["id"],
-                              name=cow["label"], added=saved["added"])
-                if outcome == "unknown":
-                    names[cow["id"]] = cow["label"]
-                    vector = track.embedding.astype(np.float32)
-                    gallery = Gallery(
-                        photo_ids=np.append(gallery.photo_ids, -1), cow_ids=np.append(gallery.cow_ids, cow["id"]),
-                        fingerprints=np.append(gallery.fingerprints, ""),
-                        vectors=np.vstack([gallery.vectors.reshape(-1, len(vector)), vector[None]]))
-        return result, gallery
+            reason = "inconnue du troupeau"
+        pending_id, again = queue(track, views.encoded(track.id), reason, tags, threshold, model_id, filename)
+        result.update(action="queued", pending_id=pending_id, reason=reason, again=again)
+        return result
 
     @app.post("/api/census")
     async def census(files: list[UploadFile], model_id: str = Form(...)) -> StreamingResponse:
-        """Film or photograph the herd: every cow seen is saved, to its herd cow or as a new unnamed cow."""
+        """Film or photograph the herd: every cow seen is saved to the herd cow she is, or queued for the operator."""
         for upload in files:
             name = upload.filename or "capture"
             if Path(name).suffix.lower() not in PHOTO_TYPES + VIDEO_TYPES:
@@ -813,10 +1026,11 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                              "threshold": model["threshold"]})
                 gallery = yield from _index(engine, model_id)
                 names = {cow["id"]: cow["label"] for cow in library.cows()}
+                herd = herd_numbers()
                 threshold = model["threshold"] or FALLBACK_THRESHOLD
                 for number, (filename, contents) in enumerate(uploads, start=1):
                     suffix = Path(filename).suffix.lower()
-                    tracker = Tracker(model["threshold"] or DEFAULT_TRACK_SIMILARITY)
+                    tracker = Tracker()
                     views = Views()
                     count = 0
                     try:
@@ -838,7 +1052,10 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                         yield _line({"type": "unreadable", "file": filename, "message": str(error)})
                     # The cows followed before a clip turned unreadable are saved all the same.
                     for track in tracker.tracks:
-                        result, gallery = settle(track, views, min(NEW_COW_VIEWS, count), gallery, names, threshold)
+                        result = settle(track, views, min(NEW_COW_VIEWS, count), gallery, names, threshold, herd,
+                                        model_id, filename)
+                        if result["added"]:
+                            changed()
                         yield _line({"type": "cow", "file": filename, **result})
                 yield _line({"type": "done"})
             except (LibraryError, *MEDIA_ERRORS, RuntimeError) as error:
@@ -846,6 +1063,70 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                 yield _line({"type": "error", "message": str(error)})
 
         return _streamed(stream(), folder)
+
+    def candidates_for(item: dict, model_id: str | None, gallery: Gallery | None, names: dict[int, str],
+                       herd: dict[str, int]) -> dict:
+        """A queued cow with what to ask about her: the closest herd cows and what her ear tag readings say."""
+        views: dict[str, list[eartags.Reading]] = {}
+        good: dict[str, bool] = {}
+        for read in item["reads"]:
+            key = str(read["view"])
+            views.setdefault(key, []).append(eartags.Reading(read["number"], read["score"]))
+            good[key] = read.get("good", True)
+        found = []
+        if gallery is not None and len(gallery):
+            vector = library.pending_vectors(model_id).get(item["id"])
+            if vector is None:
+                images = [image for image, _ in library.pending_images(item)]
+                vector = engine.embed(model_id, images).mean(axis=0) if images else None
+                if vector is not None:
+                    vector = (vector / max(float(np.linalg.norm(vector)), 1e-8)).astype(np.float32)
+                    library.set_pending_vector(item["id"], model_id, vector)
+            if vector is not None:
+                found = [{key: value for key, value in match.items() if key != "row"}
+                         for match in _matches(vector, gallery, np.zeros(len(gallery), dtype=bool), names)]
+        return {**{key: value for key, value in item.items() if key not in ("reads", "model_id")},
+                "matches": found[:CANDIDATES], "tags": eartags.decide(list(views.values()), herd, list(good.values()))}
+
+    @app.get("/api/pending")
+    def list_pending() -> list[dict]:
+        """The cows waiting to be identified, each with the closest herd cows for the default model."""
+        items = library.pending_items()
+        model_id = library.preference("default_model")
+        gallery = None
+        if items and model_id:
+            steps = engine.index(model_id)
+            while True:
+                try:
+                    next(steps)
+                except StopIteration as finished:
+                    gallery = finished.value
+                    break
+        names = {cow["id"]: cow["label"] for cow in library.cows()}
+        herd = herd_numbers()
+        return [candidates_for(item, model_id, gallery, names, herd) for item in items]
+
+    @app.get("/api/pending/views/{view_id}/image")
+    def pending_image(view_id: int, thumbnail: bool = False) -> FileResponse:
+        path = library.pending_path(view_id, thumbnail)
+        if not path.exists():
+            raise HTTPException(404, "Cette vue n'existe plus.")
+        return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+    @app.post("/api/pending/{pending_id}/answer")
+    def answer_pending(pending_id: int, body: AnswerIn) -> dict:
+        item = library.pending_item(pending_id)
+        views = library.pending_images(item, body.keep)
+        if not views:
+            raise HTTPException(400, "Gardez au moins une vue de cette vache.")
+        result = answer(body.cow_id, body.number, views, "confirmed")
+        library.delete_pending(pending_id)
+        return result
+
+    @app.delete("/api/pending/{pending_id}", status_code=204)
+    def dismiss_pending(pending_id: int) -> Response:
+        library.delete_pending(pending_id)
+        return Response(status_code=204)
 
     live: dict[str, LiveSession] = {}
     live_lock = threading.Lock()
@@ -880,7 +1161,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                 session = LiveSession(
                     id=secrets.token_urlsafe(12), model_id=model_id, gallery=gallery,
                     names={cow["id"]: cow["label"] for cow in library.cows()},
-                    tracker=Tracker(model["threshold"] or DEFAULT_TRACK_SIMILARITY, LIVE_MAX_GAP))
+                    tracker=Tracker(max_gap=LIVE_MAX_GAP))
                 open_live(session)
                 yield _line({"type": "session", "id": session.id, "photos": len(gallery),
                              "cows": len(set(gallery.cow_ids.tolist()))})
@@ -904,6 +1185,7 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
             nothing = np.zeros(len(session.gallery), dtype=bool)
             cows = [{
                 "track": item.track.id, "frames": len(item.track.vectors), "good_frames": item.track.good_frames,
+                "view": item.track.view,
                 "box": _floats(np.array(item.box) / ([image.width, image.height] * 2)),
                 "detected": item.detection is not None,
                 "weakness": item.weakness,
@@ -950,13 +1232,16 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                     "runtime": f"/api/ondevice/runtime/{RUNTIME_VERSION}/{RUNTIME_FILES[0]}",
                     "model": {"url": f"/api/ondevice/models/{model_id}?v={FORMAT}", "image_size": IMAGE_SIZE},
                     "detector": finder,
-                    "tracking": {"similarity": model["threshold"] or DEFAULT_TRACK_SIMILARITY, "max_gap": LIVE_MAX_GAP,
+                    "tracking": {"similarity": TRACK_SIMILARITY, "max_gap": LIVE_MAX_GAP,
                                  "iou": TRACK_IOU, "split_margin": SPLIT_MARGIN, "jump": JUMP,
-                                 "steady_steps": STEADY_STEPS},
+                                 "steady_steps": STEADY_STEPS, "flank_aspect": FLANK_ASPECT},
                     "top_matches": TOP_MATCHES,
+                    "top_photos": TOP_PHOTOS,
                     "names": {cow["id"]: cow["label"] for cow in library.cows()},
                     "photo_ids": gallery.photo_ids.tolist(),
                     "cow_ids": gallery.cow_ids.tolist(),
+                    # The side of the cow each photo shows: a cow is only named from a side she was seen from.
+                    "views": gallery.views.tolist(),
                     # Little-endian float32, one row of `dim` values per herd photo.
                     "dim": int(gallery.vectors.shape[1]),
                     "vectors": b64encode(gallery.vectors.astype("<f4").tobytes()).decode("ascii"),

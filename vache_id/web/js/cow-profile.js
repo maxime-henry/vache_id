@@ -20,6 +20,19 @@ export function activeMilkExclusions(cow) {
   return Object.entries(cow.milk_exclusions ?? {}).filter(([, end]) => isActive(end, today));
 }
 
+// The milk answer at a glance: "Lait OK", or which teats to keep out of the tank and until when. Offline, the
+// instructions are a kept copy: to check before milking.
+export function milkStatus(cow, { large = false } = {}) {
+  if (!cow?.milk_exclusions) return h("p", { class: "caption" }, "Consignes de traite indisponibles.");
+  const active = activeMilkExclusions(cow);
+  const size = large ? " large" : "";
+  const copy = store.offline ? h("span", { class: "milk-copy" }, "copie hors ligne, à vérifier") : null;
+  if (!active.length) return h("p", { class: `milk-status ok${size}` }, h("strong", {}, "Lait OK"), copy);
+  return h("p", { class: `milk-status alert${size}`, role: "alert" },
+    h("strong", {}, "Lait à écarter"),
+    active.map(([teat, end]) => h("span", {}, `${teat} jusqu’au ${profileDate(end)}`)), copy);
+}
+
 function udder(exclusions, onPick) {
   const today = calendarDate();
   return h("div", { class: "udder", role: "group", "aria-label": "Pis vu de dessus, tête en haut" },
@@ -36,19 +49,6 @@ function udder(exclusions, onPick) {
       h("strong", {}, key), h("span", {}, label),
       end ? h("span", { class: "udder-status" }, `${active ? "Écarter jusqu’au" : "Terminé le"} ${profileDate(end)}`) : null);
     })));
-}
-
-export function cowProfileSummary(cowId, { compact = false } = {}) {
-  const cow = store.cows.find((item) => item.id === cowId);
-  if (!cow?.milk_exclusions) return h("p", { class: "caption" }, "Consignes de traite indisponibles.");
-  const hasExclusions = Object.keys(cow.milk_exclusions).length > 0;
-  return h("div", { class: `cow-summary${compact ? " compact" : ""}` },
-    h("div", { class: "row between" },
-      h("a", { href: `#/herd/${cow.id}` }, "Fiche troupeau"),
-      cow.birth_date ? h("span", {}, `Née le ${profileDate(cow.birth_date)}`) : null),
-    h("strong", {}, "Lait à écarter du tank"),
-    store.offline ? h("p", { class: "caption" }, "Copie hors ligne : vérifiez les consignes avant la traite.") : null,
-    hasExclusions ? udder(cow.milk_exclusions) : h("p", { class: "caption" }, "Aucune exclusion enregistrée."));
 }
 
 export function cowProfileEditor(cow, onSave) {

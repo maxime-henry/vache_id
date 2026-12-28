@@ -150,7 +150,8 @@ def _load(library: Library, photo: dict) -> Image.Image:
 def prepare_split(library: Library, settings: TrainingSettings) -> tuple[list[dict], list[dict], list[dict], frozenset[int]]:
     """split_photos() of the herd, keeping the photos the starting model was trained on (returned last) to train on."""
     learned = frozenset(library.model(settings.base_model_id)["metrics"].get("training_photo_ids") or [])
-    return (*split_photos(library.photos(), settings.holdout, settings.unknown_cows, settings.seed, learned), learned)
+    return (*split_photos(library.photos(active=True), settings.holdout, settings.unknown_cows, settings.seed, learned),
+            learned)
 
 
 def describe_split(train: list[dict], validation: list[dict], unknown: list[dict]) -> dict:

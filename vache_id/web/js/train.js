@@ -1,6 +1,6 @@
 import { lineChart } from "./charts.js";
 import {
-  ACTIVE, api, busy, button, empty, field, h, hero, percent, progress, refresh, segmented, slider, store,
+  ACTIVE, api, busy, button, date, empty, field, h, hero, percent, progress, refresh, segmented, slider, store,
   tip, toast, watchJob, put, waiting } from "./core.js";
 
 const SCOPES = [
@@ -33,10 +33,35 @@ export default function trainView(root) {
   const live = h("section", { class: "card live-run" }, loadJobs);
   const summary = h("p", { class: "summary" });
   const startButton = button("Lancer l'entraînement", start);
+  // Photos confirmed since the default model was made (by the operator, or by two readings of an ear tag): once
+  // there are enough, retraining is one button away. It is never started without asking.
+  const suggestion = h("section", { class: "card suggestion", hidden: true });
   root.append(
     hero("Entraînement", "Faites le fine-tuning d'un modèle sur votre troupeau et regardez-le apprendre. Une partie des photos de chaque vache est mise de côté (held-out) pour mesurer le vrai progrès."),
+    suggestion,
     h("div", { class: "grid train" }, form, live),
   );
+
+  function renderSuggestion() {
+    const next = store.status?.retraining;
+    suggestion.hidden = !next || ACTIVE.includes(store.job?.status);
+    if (suggestion.hidden) return;
+    const retrain = button("Réentraîner maintenant", () => busy(retrain, async () => {
+      const base = store.models.find((model) => model.id === next.model_id);
+      const stamp = new Date().toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+      const job = await api("/training", { method: "POST", body: {
+        ...settings, base_model_id: next.model_id, name: `${(base?.name ?? "Modèle").replace(/ · .*$/, "")} · troupeau ${stamp}` } });
+      watchJob(job);
+    }, "Démarrage…"));
+    put(suggestion,
+      h("div", { class: "suggestion-body" },
+        h("h2", {}, next.ready ? "Réentraînement conseillé" : "Prochain réentraînement"),
+        h("p", { class: "caption" }, `${next.new_photos} ${next.new_photos === 1 ? "photo confirmée" : "photos confirmées"} depuis « ${next.model} » (${date(next.since)}). `,
+          next.ready
+            ? "Le modèle par défaut peut apprendre d'elles : les vaches seront mieux reconnues, surtout d'un jour à l'autre."
+            : `Conseillé à partir de ${next.needed} : confirmez les vaches proposées dans Identifier ou dans « À identifier ».`)),
+      next.ready ? retrain : progress(next.new_photos / next.needed, `${next.new_photos} sur ${next.needed}`, false));
+  }
 
   function defaultName() {
     const base = store.models.find((model) => model.id === settings.base_model_id);
@@ -238,16 +263,17 @@ export default function trainView(root) {
     );
   }
 
-  let seen = { models: store.models, cows: store.cows, job: store.job };
+  let seen = { models: store.models, cows: store.cows, job: store.job, status: store.status };
   const unsubscribe = store.subscribe(() => {
     if (store.models !== seen.models || store.cows !== seen.cows) {
       seen = { ...seen, models: store.models, cows: store.cows };
       renderForm();
     }
-    if (store.job !== seen.job) {
-      seen.job = store.job;
+    if (store.job !== seen.job || store.status !== seen.status) {
+      seen = { ...seen, job: store.job, status: store.status };
       renderLive();
       renderSummary();
+      renderSuggestion();
     }
   });
   Promise.all([refresh("models", "cows", "status"), api("/training")])

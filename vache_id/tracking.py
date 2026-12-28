@@ -2,12 +2,17 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from vache_id.census import view_of
 from vache_id.detection import iou
 
 TRACK_IOU = 0.3
 MAX_GAP = 2
+# Similarity that continues a cow without her box overlapping: fixed, whatever the model's decision threshold, so
+# that recalibrating a threshold never changes how cows are followed. Within a barn clip, views of one cow score 0.81
+# (median) and neighbours 0.68, 0.82 for the closest 5%: when in doubt a new cow starts.
+TRACK_SIMILARITY = 0.85
 # An overlapping box still starts a new cow when it looks this much less alike than a confident match.
-SPLIT_MARGIN = 0.3
+SPLIT_MARGIN = 0.25
 # Seen again in the very next frame, a cow looks about as much like her previous view as she usually does from one
 # frame to the next. A view this much less alike than the track's usual step is another cow that took her place,
 # as when the camera pans along the feed barrier and the box (often the whole frame) stays put.
@@ -25,10 +30,18 @@ class Track:
     good: list[bool] = field(default_factory=list)
     # Similarity of each view to the one just before it, when seen in consecutive frames.
     steps: list[float] = field(default_factory=list)
+    # Width over height of each view's box.
+    aspects: list[float] = field(default_factory=list)
 
     @property
     def good_frames(self) -> int:
         return sum(self.good)
+
+    @property
+    def view(self) -> str:
+        """Which side of the cow her good views show ("head" or "flank"; all views if none is good)."""
+        aspects = [aspect for aspect, good in zip(self.aspects, self.good) if good] or self.aspects
+        return view_of(float(np.median(aspects)), 1.0) if aspects else "head"
 
     def jumps(self, vector: np.ndarray, frame: int) -> bool:
         """Whether `vector`, seen at `frame`, breaks with this track's usual frame-to-frame similarity."""
@@ -53,7 +66,7 @@ class Tracker:
     harmless, merging two cows corrupts both identities. Tracks unseen for more than `max_gap` frames end.
     """
 
-    def __init__(self, similarity: float, max_gap: int = MAX_GAP):
+    def __init__(self, similarity: float = TRACK_SIMILARITY, max_gap: int = MAX_GAP):
         self.similarity = similarity
         self.split = similarity - SPLIT_MARGIN
         self.max_gap = max_gap
@@ -88,5 +101,6 @@ class Tracker:
             track.box, track.last_seen = box, self.frame
             track.vectors.append(vector)
             track.good.append(good[index])
+            track.aspects.append((box[2] - box[0]) / max(box[3] - box[1], 1))
             result.append(track)
         return result

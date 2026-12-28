@@ -5,15 +5,21 @@ your computer in a browser-based workspace (interface in French; statistics and 
 learning terms such as threshold, epoch, learning rate, Rank-1 or mAP stay in English).
 Every setting and metric has a **?** badge that explains it on hover (or tap on a phone). You can:
 
-- **Identifier** (identify): use **Photo ou vidéo** to analyze a photo or clip and see the
-  decision and closest herd photos for each cow. Server analysis also shows the fingerprint
-  comparison and embedding map.
-  Or use **En direct** to film with a phone or webcam and see each cow boxed and named
-  continuously. **Prendre une photo** freezes a frame and opens its analysis using the same
-  compute mode as the camera. Under a recognized cow, both modes show her date of birth and
-  the recorded milk exclusions. Offline, this is a cached copy: verify it before milking.
+- **Identifier** (identify): on a phone it opens straight on the camera (**En direct**): each cow is
+  boxed and named continuously, and the cow in front of the camera gets a large card with her number
+  and **Lait OK**, or the teats whose milk must stay out of the tank and until when (the phone
+  buzzes once per named cow, longer for an exclusion, where the browser allows it). Offline, the
+  milk instructions are a kept copy: verify them before milking. **Prendre une photo** freezes a
+  frame and opens its analysis. **Photo ou vidéo** analyzes a photo or clip. When a cow is named,
+  one tap confirms it (**Oui, c'est 7960**); otherwise the app asks **Quelle vache est-ce ?** with
+  photos of the closest cows, her ear tag when it was read, her number to type, or a new cow.
+  Each answer adds her best views to her record, with **Annuler** to take it back. On the PC
+  running Vache ID, **Réglages experts** hold the model, compute and threshold, and the analysis
+  also shows the closest cows' scores, the fingerprint comparison and the embedding map.
 - **Troupeau** (herd): manage cows by their unique, digits-only ear-tag number, with an optional
-  name. The register shows birth dates, photos and active milk exclusions, with **Sans numéro**
+  name. **À identifier** lists the cows a census could not name, to answer with one tap. **À
+  filmer** lists what each cow's photos still lack (another day, a side, the head, sharper
+  views). The register shows birth dates, photos and active milk exclusions, with **Sans numéro**
   and **Lait à écarter** filters. Search by name or number, including from the top bar as
   you scroll. Existing numeric identifiers keep their leading zeros; text-only identifiers
   become optional names on records that still need a number. Open a cow's profile to enter
@@ -22,9 +28,10 @@ Every setting and metric has a **?** badge that explains it on hover (or tap on 
   on cow **8034** for **7 days**.
   Today is day 1, and the displayed end date is included. Each teat has its own end date.
   Merging duplicate cows keeps the later exclusion date for each teat.
-- **Modèles** (models): add pretrained networks, measure them on your herd and calibrate the match
-  threshold from the score distributions.
-- **Entraînement** (training): fine-tune a model on your herd with live loss and held-out accuracy curves.
+- **Modèles** (models): add pretrained networks and measure them on your herd. The default model's
+  threshold calibrates itself on the herd after each change; you can still set one by hand.
+- **Entraînement** (training): fine-tune a model on your herd with live loss and held-out accuracy
+  curves. Once enough cows have been confirmed, retraining is suggested with one button.
 
 ## Start
 
@@ -69,8 +76,15 @@ computer, rather than opening the AWS-hosted app, incurs no Vache ID AWS compute
 
 #### Live camera (Identifier → En direct)
 
-**En direct** films continuously, and each cow's box, name and score update on the
-picture. **Calcul** chooses where frames are analyzed:
+On a phone, **Identifier** opens on the camera and starts it (the browser asks for camera access
+the first time). **En direct** films continuously, and each cow's box, name and score update on
+the picture. Below it, a large card answers for the cow in front of the camera: her number and
+name, then **Lait OK** in green or **Lait à écarter** in orange with each teat and its last day.
+**À confirmer** or **Inconnue** means the app is not sure: **Prendre une photo** to say who she
+is. The button at the top right of the picture switches between the back and front cameras.
+Where frames are analyzed is chosen on its own: on the phone when its browser has WebGPU, else
+on the server. On the PC running Vache ID, **Réglages experts** below the picture can force one
+(**Calcul**) and pick another model:
 
 - **Téléphone** (default when the browser has WebGPU): detection, embeddings, tracking and
   matching all run on the phone with [onnxruntime-web](https://onnxruntime.ai): the
@@ -88,11 +102,11 @@ Once **Téléphone** has run with the server on, the phone keeps the app, the mo
 herd it received: when the server is off or out of reach (at the barn, or switched off to
 save money), the app still opens, says so in an orange banner with a **Démarrer le serveur**
 link. Both **En direct** and photos in **Photo ou vidéo** can identify cows using the
-downloaded models and last saved herd, without uploading the photo. When online, choose
-**Calcul des photos → Téléphone** to use those same downloads; for a model that has not
-been downloaded yet, leave the server on for the first analysis. Offline, photos use the
-phone automatically. Video files, fingerprint comparisons, embedding maps, herd changes
-and training still need the server.
+downloaded models and last saved herd, without uploading the photo, and cows identified then
+are kept on the phone until the server is back (see Where data is stored). Photos analyzed on
+the phone do not read ear tags; for a model that has not been downloaded yet, leave the server
+on for the first analysis. Video files, ear tags, fingerprint comparisons, embedding maps and
+training still need the server.
 While filming, a line on the picture says what to do when no cow can be recognized well:
 come closer, step back, film the cow whole and from the side, or keep filming a few seconds.
 
@@ -111,7 +125,8 @@ A home-screen app added from the `http://` address must be added again from the 
 On the server, the rate depends on the computer: about 1 to 1.5 frames per second on a CPU,
 more on a GPU. On the phone, it depends on the phone (about 3 frames per second on a recent PC).
 Each cow's embeddings are averaged over its good views, so keep a cow in frame for a few
-seconds for a stable answer. The name uses the model's saved threshold and a margin of 0.05;
+seconds for a stable answer. The name uses the model's threshold, a margin of 0.05 and the side
+rule (see How a decision is made);
 the screen stays awake while filming, and the camera stops when you switch modes or leave the page.
 
 #### From anywhere, with Tailscale (recommended)
@@ -268,42 +283,59 @@ it opens directly as before.
    choose a different model in **Modèles**, or use **Ajouter une vache** to create a record and
    add that cow's media manually without a recognition model.
 2. Under **Recenser le troupeau**, use **Choisir des vidéos ou des photos**. Film the herd with
-   the phone (walk along the cows, keeping them whole in frame, from the side and fairly close).
-   The model adds the best views to cows it clearly recognizes and creates a cow **without
-   number** (« Sans numéro #12 ») for an unknown cow with enough good views. Uncertain or badly
-   seen cows are skipped. A cow seen in several clips is saved once. Clips are read over their
+   the phone (walk along the cows, keeping them whole in frame, from the side and fairly close,
+   and film their heads at the feed barrier too). Each cow is named by her ear tag when the same
+   herd number is read on two of her views and no other herd number is, or by her coat when the
+   model clearly recognizes her; her best views then join her photos. Every other cow waits in
+   **À identifier** with her best views, the closest herd cows and any tag reading: tap the right
+   cow, type her number (a new number creates her record), or choose **Nouvelle vache sans
+   numéro**. Tap a view first to leave it out (another cow caught by mistake). Two different herd
+   tags read on one cow also send her there: the census probably followed two cows as one. A cow
+   seen in several clips waits only once; badly seen cows are left out. Clips are read over their
    whole length, up to 3 frames per second (the sharpest of each slice) and 60 frames at most.
    Move slowly in good light: cows are found on frames reduced to 1280 px, but each cow is cut
    from the full-resolution frame (up to 1280 px per crop), so 4K clips give sharper herd photos
-   than 1080p ones, especially for cows far from the camera. In the
-   report, choose **Numéroter les nouvelles vaches** to
-   jump to **Sans numéro** and enter each ear tag number. If a number already exists, confirm
-   before merging the two records. On a cow's page, **Fusionner avec…** merges duplicates and
-   **Déplacer…** on a photo moves it to the right cow (or to a new cow without number); on a phone,
-   tap **Gérer les photos** first (photos flagged by the herd check show it directly). Number or
-   merge those cows before training: a cow recorded twice teaches the model to tell it apart
-   from itself.
+   (and more readable tags) than 1080p ones, especially for cows far from the camera. On a cow's
+   page, **Fusionner avec…** merges duplicates and **Déplacer…** on a photo moves it to the right
+   cow (or to a new cow without number); on a phone, tap **Gérer les photos** first (photos flagged
+   by the herd check show it directly). Merge duplicates before training: a cow recorded twice
+   teaches the model to tell it apart from itself.
+
+   Ear tags are read on the server with PaddleOCR's PP-OCRv4 text models, downloaded once (about
+   15 MB, from a pinned RapidOCR release checked against its SHA-256) and run with ONNX Runtime:
+   about half a second per view read (on a cow's sharpest views, 8 at most, stopping after 4 in a
+   row show no number), and about 100 MB of memory. A reading is only a
+   hint (a blurred 7 reads as a 2, a cut tag as a part of its number), so a single reading, or one
+   on a crowded view where a neighbour's tag may show, only suggests a cow. Without internet on the
+   first census, tags are simply not read.
 
    On a cow's page, **Ajouter des photos ou une vidéo** adds media by hand. Clips add about one
    frame per second (up to 30 per clip), with a progress line while each clip is read. Exact
    duplicate images are skipped. Photos are re-encoded without metadata and stored in
    `data\library`. Each photo keeps the box of its largest cow, so add captures where the cow
-   is alone or clearly the biggest.
+   is alone or clearly the biggest. The page shows how many days of photos she has, how many
+   from the front and from the side, and what to film next.
 
-   **Qualité du troupeau → Vérifier** then lists what may hold back each cow's recognition:
-   fewer than 3 photos, views all from one clip, photos that look more like another cow
-   than like her own other photos (often a photo filed under the wrong cow), and photos
-   where no cow was found (the whole picture, background included, then stands for the cow).
-3. **Modèles → Évaluer sur le troupeau**, then choose a threshold from the histogram. The census
-   uses this threshold too (0.60 until calibrated), so calibrate it early.
-4. **Identifier → Photo ou vidéo.** Drop a photo or clip that is not in the herd. Each unknown cow with enough good
-   views joins the herd automatically as a cow without number; give it its number right
-   there, or undo. To add a recognized cow's views to the herd, confirm it with
-   **Ajouter au troupeau**. Check the ear tag first; the herd is the ground truth.
+   **À filmer** lists every cow whose photos lack something, most urgent first: no or few
+   photos, a single day (one light, one pose), never seen from the side or from the front, mostly
+   small or distant views, or photos set aside. **Qualité du troupeau → Vérifier** compares the
+   photos with the model: photos that look more like another cow than like her own other photos
+   (often a photo filed under the wrong cow), and photos where no cow was found (the whole
+   picture, background included, then stands for the cow).
+3. The default model's threshold calibrates itself (see How a decision is made). Until the herd
+   has photos of the same cows on different days, it keeps the threshold it has (0.60 for a
+   model never calibrated): **Modèles** shows what is missing.
+4. **Identifier → Photo ou vidéo.** Drop a photo or clip. Confirm each named cow with one tap, or
+   say who an unknown one is: her views join her record right away. Check the ear tag first; the
+   herd is the ground truth.
 5. **Entraînement** once you have several photos per cow. Start with **Derniers blocs**, a learning
    rate of 1e-4 and 6–10 epochs. The run keeps the epoch with the best held-out results,
    stops early once 3 epochs in a row bring no progress (**Patience**, under **Avancé**),
-   saves it as a new model and sets its threshold from the held-out photos.
+   saves it as a new model and sets its threshold from the held-out photos. Once 30 photos have
+   been confirmed since the default model was made (answers in Identifier or **À identifier**, and
+   cows named by their tag), **Entraînement** suggests retraining it with one button, and the
+   navigation bar on the PC shows **Réentraînement conseillé**. Nothing is trained without asking,
+   and the new model only becomes the default when you choose it in **Modèles**.
 
 ## How a decision is made
 
@@ -318,20 +350,35 @@ Each cow crop is resized to 224 × 224 and turned into a 512-number feature vect
 their embeddings (cosine similarity): the sum of the "Accord" (agreement) row in the
 fingerprint comparison in **Photo ou vidéo**, which can also sort features by contribution and
 show each feature's values on hover.
-A cow's score is its best-matching herd photo. In clips, each box continues a cow seen in
-the previous frames when the embeddings match, or when the boxes overlap and the
+A cow's score is the mean of her two most similar herd photos (her only one when she has a
+single photo), so that one photo of the wrong cow cannot name a cow on its own. In clips, each
+box continues a cow seen in the previous frames when the embeddings match (0.85 or more, a
+fixed bar that does not move with the decision threshold), or when the boxes overlap and the
 appearance does not clearly contradict it; when in doubt a new cow starts, because
 merging two cows would corrupt both identities. Each cow's embeddings are averaged over
 its good views only: views where the cow is cut off in a corner, covers less than 5% of
 the image or is detected with a score below 0.6 are tracked but left out. The closest cow
-is named when its score reaches the model's threshold and leads the runner-up by the
-margin (0.05 by default; on the herd photos every wrong answer led by 0.036 or less).
-Below the threshold the cow is reported as unknown; above it with a smaller lead, as
-uncertain.
+is named when its score reaches the model's threshold, leads the runner-up by the
+margin (0.05 by default; on the herd photos every wrong answer led by 0.036 or less), and
+the herd has photos of her from the same side: a cow seen from the front (a box narrower than
+1.25 times its height: the head at the feed barrier) is only named if the herd has front views
+of her, a cow seen from the side only if it has side views. A face and a flank share nothing a
+model could compare. Below the threshold the cow is reported as unknown; above it with a smaller
+lead or from a side never seen, as uncertain, and the app asks who she is.
+
+After each change to the herd (a census, an answer, a photo moved or deleted), the server
+recalibrates the default model in the background. It first sets aside the census views that fit
+far worse than the other views of their cow from the same clip (a neighbour the census took for
+her): they stay on her page, marked, and **Garder** brings one back for good. Then it measures
+each herd photo against the photos of the same cow taken on other days, and sets the threshold
+that names at most 5% of unknown cows (see Reading the numbers honestly), once it has 20 such
+photos of 3 cows or more; fewer would give a threshold more random than the one in place. A
+threshold set by hand (in **Modèles** or **Réglages experts**) stays until **Revenir au
+calibrage automatique**.
 
 For the highest accuracy, enroll herd photos taken from the same viewpoint as the camera
 you test with (a top-down pen photo and a head-on view at the feeding barrier share
-little), retrain on them, then recalibrate the threshold with **Évaluer sur le troupeau**.
+little), on several days, then retrain on them.
 
 The server runs the detector and the models with [ONNX Runtime](https://onnxruntime.ai), from
 the same ONNX exports as the phone: about 0.2 s per frame for detection on two CPU cores, three
@@ -346,23 +393,31 @@ computer allows instead, frame after frame, with the same detection, tracking an
 
 Everything lives in the library folder (`data\library` by default, or `--data`):
 
-- `library.sqlite3`: cows (an unnamed cow has a NULL name until it gets its number), photos
+- `library.sqlite3`: cows (an unnamed cow has a NULL number until it gets one), photos
   (with the cow's `box` in pixels, found once by the
-  detector; photos saved by a census or a test are already cropped to their cow), models (with their threshold and metrics) and the
+  detector; photos saved by a census or a test are already cropped to their cow; `origin` tells how
+  each joined: by hand, by a census that recognized her, confirmed by you, or by her ear tag;
+  `set_aside` marks photos left out of recognition), models (with their threshold, metrics and
+  latest calibration) and the
   `embeddings` table. Each herd photo's embedding is computed once per model and cached
   there as a 512 × float32 BLOB (2,048 bytes), keyed by `model_id` and `photo_id`.
-  Embeddings are removed with their photo or model.
+  Embeddings are removed with their photo or model. The `pending` and `pending_views` tables
+  hold the cows waiting in **À identifier**, with their tag readings.
 - `photos\<id>.jpg` and `photos\<id>_thumb.jpg`: the normalized herd photos.
+- `pending\<id>.jpg`: the views of the cows waiting to be identified, removed once answered.
 - `models\<id>.pth`: model weights.
 
 The embedding of a capture analyzed in **Photo ou vidéo** is computed in memory and never
-saved. The best views of each cow it shows (6 at most) stay in memory for half an hour, so an
-unknown cow can join the herd, automatically, or a known one when you confirm it. The live stream
+saved. The best views of each cow it shows (6 at most) stay in memory for half an hour, until you
+say which cow she is. On the phone, the views of a cow you identify are sent to the server, or kept
+on the phone (IndexedDB) while the server is out of reach and sent as soon as it answers; the
+offline banner counts them. The live stream
 is not saved; taking a photo sends that frame for detailed analysis. `tls\cert.pem` and `tls\key.pem`
 hold the self-signed certificate used by `--https`.
 `ondevice\` holds the ONNX exports of the detector and of each model (run by the server, and
-downloaded by phones for on-device analysis) and onnxruntime-web: rebuilt on demand, so it can
-be deleted and is not copied by `deploy\aws.ps1 push-data`.
+downloaded by phones for on-device analysis), onnxruntime-web and the ear tag reader
+(`eartags-<version>`): rebuilt on demand, so it can be deleted and is not copied by
+`deploy\aws.ps1 push-data`.
 
 Fine-tuning uses batches of several cows with several photos each and a batch-hard
 triplet loss: each photo's least similar same-cow photo must be closer than its most
@@ -377,9 +432,11 @@ coat pattern belongs to no real cow.
 - **Évaluer sur le troupeau** matches each herd photo against the others, but never against
   frames of its own clip (they are near copies), and never uses a fine-tuned model's training
   photos as queries. Photos taken seconds apart but uploaded as separate photos still look
-  alike, so the result stays optimistic for them.
-- The suggested threshold lets through at most 5% of unknown cows *with 90% confidence*: on
-  fewer than 45 photos it sits above every unknown-cow score.
+  alike, so the result stays optimistic for them. It scores cows like recognition does (mean of
+  their two closest photos), and leaves set-aside photos out.
+- The suggested threshold, and the one the automatic calibration sets, lets through at most 5%
+  of unknown cows *with 90% confidence*: on fewer than 45 photos it sits above every unknown-cow
+  score, so it starts high and comes down as cows are confirmed on new days.
 - The held-out numbers in **Entraînement** use photos (whole clips) the model never trained on,
   but they still come from the same days. For a real estimate, run the benchmark below on
   photos from another day, including cows that are not in the herd.

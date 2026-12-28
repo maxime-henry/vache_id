@@ -1,8 +1,9 @@
 // Recognize the cows on the phone itself. Detection, embeddings, tracking and matching all run in the browser with
 // onnxruntime-web: on the graphics chip (WebGPU) when the phone has one, else on its CPU (WebAssembly). The server
 // only hands over the exported models, downloaded once and kept in the phone's cache, and the herd's embeddings.
-// select() and weakness() mirror vache_id/detection.py, Tracker mirrors vache_id/tracking.py and matches() mirrors
-// server._matches: keep them in step. Their thresholds come from the server with the gallery.
+// select() and weakness() mirror vache_id/detection.py, Tracker (and Track.view) mirrors vache_id/tracking.py,
+// matches() mirrors server._matches and crop() census.view_flaw's size and crowding checks: keep them in step.
+// Their thresholds come from the server with the gallery.
 import { TOUCH, cowLabel, failure, ndjson, store } from "./core.js";
 
 export const COMPUTE_KEY = "vache-id-live-compute";
@@ -218,21 +219,31 @@ function unit(vector) {
 
 class Track {
   constructor(id, box, lastSeen, dim) {
-    Object.assign(this, { id, box, lastSeen, frames: 0, goodFrames: 0, last: null, steps: [] });
+    Object.assign(this, { id, box, lastSeen, frames: 0, goodFrames: 0, last: null, steps: [], aspects: [] });
     this.all = new Float64Array(dim);
     this.good = new Float64Array(dim);
   }
 
   // The mean direction of the good views only (all views when none is good): the sum points the same way.
-  add(vector, good) {
+  add(vector, good, aspect) {
     this.frames += 1;
     for (let i = 0; i < vector.length; i += 1) this.all[i] += vector[i];
     if (good) {
       this.goodFrames += 1;
       for (let i = 0; i < vector.length; i += 1) this.good[i] += vector[i];
     }
+    this.aspects.push([aspect, good]);
     this.embedding = unit(this.goodFrames ? this.good : this.all);
     this.last = vector;
+  }
+
+  // Which side of the cow her good views show (all views when none is good), as tracking.Track.view.
+  view(flankAspect) {
+    const good = this.aspects.filter(([, isGood]) => isGood);
+    const aspects = (good.length ? good : this.aspects).map(([aspect]) => aspect).sort((a, b) => a - b);
+    const middle = aspects.length >> 1;
+    const median = aspects.length % 2 ? aspects[middle] : (aspects[middle - 1] + aspects[middle]) / 2;
+    return median >= flankAspect ? "flank" : "head";
   }
 
   // Whether `vector`, seen at `frame`, breaks with this track's usual frame-to-frame similarity.
@@ -281,7 +292,7 @@ class Tracker {
       }
       track.box = box;
       track.lastSeen = this.frame;
-      track.add(vectors[index], good[index]);
+      track.add(vectors[index], good[index], (box[2] - box[0]) / Math.max(box[3] - box[1], 1));
       return track;
     });
   }
@@ -349,6 +360,11 @@ function resize(pixels, width, height, size, target, offset) {
 }
 
 const round = (value) => Math.round(value * 10000) / 10000;
+// Crops sent to the server when the operator identifies a cow: cut from the full-size picture like herd photos,
+// at most this wide, and turned away (as census.view_flaw does) when too small or crowded by another cow.
+const CROP_SIDE = 1280;
+const MIN_CROP_SIDE = 96;
+const CROWDED = 0.5;
 
 class Recognizer {
   constructor({ ort, detector, embedder, gallery, hardware }) {
@@ -357,9 +373,17 @@ class Recognizer {
     this.tracking = gallery.tracking;
     this.size = gallery.model.image_size;
     this.top = gallery.top_matches;
+    // Galleries kept before cows were scored on several photos, or had their sides recorded, still work.
+    this.topPhotos = gallery.top_photos ?? 1;
+    this.flankAspect = gallery.tracking.flank_aspect ?? 1.25;
     this.names = gallery.names;
     this.photoIds = gallery.photo_ids;
     this.cowIds = gallery.cow_ids;
+    this.seen = new Map();
+    (gallery.views ?? []).forEach((view, row) => {
+      const views = this.seen.get(this.cowIds[row]) ?? new Set();
+      this.seen.set(this.cowIds[row], views.add(view));
+    });
     const bytes = Uint8Array.from(atob(gallery.vectors), (char) => char.charCodeAt(0));
     const values = new Float32Array(bytes.buffer);
     this.vectors = this.photoIds.map((_, row) => values.subarray(row * gallery.dim, (row + 1) * gallery.dim));
@@ -377,18 +401,21 @@ class Recognizer {
     this.index = 0;
   }
 
+  // Each cow scored on the mean of her `topPhotos` closest herd photos, best first: as server._matches.
   matches(vector) {
     const scores = this.vectors.map((row) => dot(row, vector));
     const order = scores.map((_, row) => row).sort((a, b) => scores[b] - scores[a]);
-    const found = [], seen = new Set();
+    const cows = new Map();
     for (const row of order) {
-      if (found.length === this.top) break;
       const cowId = this.cowIds[row];
-      if (seen.has(cowId)) continue;
-      seen.add(cowId);
-      found.push({ cow_id: cowId, name: this.names[cowId] ?? "?", score: round(scores[row]), photo_id: this.photoIds[row] });
+      const cow = cows.get(cowId) ?? { photo_id: this.photoIds[row], values: [] };
+      if (cow.values.length < this.topPhotos) cow.values.push(scores[row]);
+      cows.set(cowId, cow);
     }
-    return found;
+    return [...cows].map(([cowId, cow]) => ({
+      cow_id: cowId, name: this.names[cowId] ?? "?", photo_id: cow.photo_id, views: [...(this.seen.get(cowId) ?? [])],
+      score: round(cow.values.reduce((sum, value) => sum + value, 0) / cow.values.length),
+    })).sort((a, b) => b.score - a.score).slice(0, this.top);
   }
 
   async detect(source, width, height) {
@@ -459,7 +486,7 @@ class Recognizer {
     const cows = tracks.map((track, index) => {
       const [x1, y1, x2, y2] = boxes[index];
       return {
-        track: track.id, frames: track.frames, good_frames: track.goodFrames,
+        track: track.id, frames: track.frames, good_frames: track.goodFrames, view: track.view(this.flankAspect),
         box: [round(x1 / width), round(y1 / height), round(x2 / width), round(y2 / height)],
         detected: detections[index] != null,
         weakness: weak[index],
@@ -467,6 +494,21 @@ class Recognizer {
       };
     });
     return { index: this.index, cows, elapsed: Math.round(performance.now() - started) };
+  }
+
+  // The cow inside `box` (fractions of the picture), cut from the full-size picture as a JPEG, or null when she is
+  // too small or another cow's box covers too much of her.
+  async crop(source, box, boxes, sourceWidth, sourceHeight) {
+    const [x1, y1, x2, y2] = box.map((value, axis) => value * (axis % 2 ? sourceHeight : sourceWidth));
+    const width = x2 - x1, height = y2 - y1;
+    const crowded = boxes.some((other) => other !== box && overlap(other.map((value, axis) => value * (axis % 2 ? sourceHeight : sourceWidth)),
+      [x1, y1, x2, y2]) >= CROWDED * width * height);
+    if (Math.min(width, height) < MIN_CROP_SIDE || crowded) return null;
+    const scale = Math.min(1, CROP_SIDE / Math.max(width, height));
+    const canvas = document.createElement("canvas");
+    Object.assign(canvas, { width: Math.round(width * scale), height: Math.round(height * scale) });
+    canvas.getContext("2d").drawImage(source, x1, y1, width, height, 0, 0, canvas.width, canvas.height);
+    return new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
   }
 
   async photo(file) {
@@ -479,6 +521,13 @@ class Recognizer {
         canvas.width = Math.max(1, Math.round(image.width * scale));
         canvas.height = Math.max(1, Math.round(image.height * scale));
         canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+      }
+      const boxes = result.cows.map((cow) => cow.box);
+      for (const cow of result.cows) {
+        // Only good views may join the herd, as on the server.
+        cow.crop = cow.weakness || (this.rules && !cow.detected) ? null
+          : await this.crop(image, cow.box, boxes, image.width, image.height);
+        cow.views = cow.crop ? 1 : 0;
       }
       return { ...result, preview: canvas.toDataURL("image/jpeg").split(",")[1] };
     } finally {

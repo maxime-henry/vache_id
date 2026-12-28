@@ -40,13 +40,20 @@ export async function api(path, { method = "GET", body, form } = {}) {
   return response.status === 204 ? null : response.json();
 }
 
-// "known" when the best cow clears both the threshold and the margin over the runner-up.
+// "known" when the best cow clears both the threshold and the margin over the runner-up and, given the side of her
+// that was seen (`view`, "head" or "flank"), has herd photos of that side: a head is only named from heads.
 // Mirrored by vache_id/census.py decide(), which settles the cows of a herd census: keep them in sync.
-export function decide(matches, threshold, margin) {
+export function decide(matches, threshold, margin, view) {
   const [best, second] = matches;
   if (!best || best.score < threshold) return "unknown";
-  return second && best.score - second.score < margin ? "unsure" : "known";
+  if (second && best.score - second.score < margin) return "unsure";
+  return view && best.views?.length && !best.views.includes(view) ? "unsure" : "known";
 }
+
+export const VIEW_NAMES = { head: "de face", flank: "de côté" };
+// A short buzz when a cow is named, a long one when her milk must stay out of the tank (where the phone can buzz:
+// Safari on iPhone cannot).
+export const buzz = (alert) => navigator.vibrate?.(alert ? [220, 90, 220, 90, 220] : 40);
 
 export const cowLabel = (cow) => cow.label ?? cow.name;
 export const isCowNumber = (value) => /^[0-9]{1,80}$/.test(value);
@@ -205,6 +212,8 @@ export const store = {
   job: null,
   // The server is off or out of reach: the app runs on kept copies (see sw.js).
   offline: false,
+  // Answers kept on the phone until the server is back (see outbox.js).
+  outbox: 0,
   listeners: new Set(),
   subscribe(listener) {
     this.listeners.add(listener);

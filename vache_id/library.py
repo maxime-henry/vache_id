@@ -3,12 +3,14 @@ import sqlite3
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
 from PIL import Image
 
+from vache_id.census import VIEWS, view_of
 from vache_id.media import fingerprint
 
 COW_TABLE = """(
@@ -29,7 +31,10 @@ CREATE TABLE IF NOT EXISTS photos (
     height INTEGER NOT NULL,
     source TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    box TEXT
+    box TEXT,
+    origin TEXT,
+    verified INTEGER NOT NULL DEFAULT 0,
+    set_aside INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS models (
     id TEXT PRIMARY KEY,
@@ -49,8 +54,34 @@ CREATE TABLE IF NOT EXISTS embeddings (
     PRIMARY KEY (model_id, photo_id)
 );
 CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pending (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    reason TEXT,
+    tags TEXT NOT NULL DEFAULT '{{}}',
+    model_id TEXT,
+    vector BLOB
+);
+CREATE TABLE IF NOT EXISTS pending_views (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pending_id INTEGER NOT NULL REFERENCES pending(id) ON DELETE CASCADE,
+    source TEXT NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL
+);
 """
 UNNAMED = "Sans numéro #"
+# How a photo joined the herd. Confirmed ones (by the operator or two readings of her ear tag) are what a retraining
+# learns from; the census adds views of cows the model recognized by itself.
+ORIGINS = ("manual", "census", "confirmed", "tag")
+CONFIRMED = ("confirmed", "tag")
+# Below this many pixels on its short side, a cow's crop holds too little of her coat: worth filming again.
+LOW_RES = 160
+# Fewer photos than this cannot show both sides and the head.
+FEW_PHOTOS = 3
+# Views kept for one cow waiting to be identified.
+PENDING_VIEWS = 12
 NUMBER_LABEL = f"COALESCE(c.number, '{UNNAMED}' || c.id)"
 COW_LABEL = f"{NUMBER_LABEL} || COALESCE(' · ' || c.name, '')"
 COW_COLUMNS = f"""
@@ -91,13 +122,17 @@ class Library:
         self.root = root
         self.photo_dir = root / "photos"
         self.model_dir = root / "models"
-        self.photo_dir.mkdir(parents=True, exist_ok=True)
-        self.model_dir.mkdir(parents=True, exist_ok=True)
+        self.pending_dir = root / "pending"
+        for folder in (self.photo_dir, self.model_dir, self.pending_dir):
+            folder.mkdir(parents=True, exist_ok=True)
         self.path = root / "library.sqlite3"
         with self.connect() as db:
             db.executescript(SCHEMA)
-            if "box" not in {row["name"] for row in db.execute("PRAGMA table_info(photos)")}:
-                db.execute("ALTER TABLE photos ADD COLUMN box TEXT")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(photos)")}
+            for column, kind in (("box", "TEXT"), ("origin", "TEXT"), ("verified", "INTEGER NOT NULL DEFAULT 0"),
+                                 ("set_aside", "INTEGER NOT NULL DEFAULT 0")):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE photos ADD COLUMN {column} {kind}")
         self._migrate_cows()
 
     def _migrate_cows(self) -> None:
@@ -135,8 +170,46 @@ class Library:
                 yield db
 
     @staticmethod
-    def _cow(row: sqlite3.Row) -> dict:
-        return {**dict(row), "unnamed": bool(row["unnamed"]), "milk_exclusions": json.loads(row["milk_exclusions"])}
+    def _cow(row: sqlite3.Row, coverage: dict | None = None) -> dict:
+        """A cow, with what her herd photos cover: how many days she was filmed, from which side, and what to film
+        next ("missions", most useful first). Set-aside photos count for nothing but their own mission."""
+        stats = coverage or {"days": set(), "views": dict.fromkeys(VIEWS, 0), "low_res": 0, "set_aside": 0,
+                             "active": 0}
+        missions = []
+        if not stats["active"]:
+            missions.append("none")
+        else:
+            if stats["active"] < FEW_PHOTOS:
+                missions.append("few")
+            if len(stats["days"]) < 2:
+                missions.append("one_day")
+            missions += [f"no_{view}" for view in VIEWS if not stats["views"][view]]
+            if 2 * stats["low_res"] >= stats["active"]:
+                missions.append("low_res")
+        if stats["set_aside"]:
+            missions.append("set_aside")
+        return {**dict(row), "unnamed": bool(row["unnamed"]), "milk_exclusions": json.loads(row["milk_exclusions"]),
+                "days": len(stats["days"]), "views": stats["views"], "low_res": stats["low_res"],
+                "set_aside": stats["set_aside"], "missions": missions}
+
+    @staticmethod
+    def _coverage(db: sqlite3.Connection, cow_id: int | None = None) -> dict[int, dict]:
+        rows = db.execute("SELECT cow_id, width, height, box, created_at, set_aside FROM photos"
+                          + (" WHERE cow_id = ?" if cow_id is not None else ""), () if cow_id is None else (cow_id,))
+        stats: dict[int, dict] = {}
+        for row in rows:
+            item = stats.setdefault(row["cow_id"], {"days": set(), "views": dict.fromkeys(VIEWS, 0), "low_res": 0,
+                                                    "set_aside": 0, "active": 0})
+            if row["set_aside"]:
+                item["set_aside"] += 1
+                continue
+            box = json.loads(row["box"]) if row["box"] else None
+            width, height = (box[2] - box[0], box[3] - box[1]) if box else (row["width"], row["height"])
+            item["active"] += 1
+            item["days"].add(row["created_at"][:10])
+            item["views"][view_of(width, height)] += 1
+            item["low_res"] += min(width, height) < LOW_RES
+        return stats
 
     def cows(self) -> list[dict]:
         """Numbered cows by tag, then cows awaiting a tag, newest first."""
@@ -144,17 +217,34 @@ class Library:
             rows = db.execute(f"""
                 SELECT {COW_COLUMNS} FROM cows c LEFT JOIN photos p ON p.cow_id = c.id
                 GROUP BY c.id ORDER BY c.number IS NULL, length(c.number), c.number, c.id DESC
-            """)
-            return [self._cow(row) for row in rows]
+            """).fetchall()
+            coverage = self._coverage(db)
+            return [self._cow(row, coverage.get(row["id"])) for row in rows]
 
     def cow(self, cow_id: int) -> dict:
         with self.connect() as db:
             row = db.execute(f"""
                 SELECT {COW_COLUMNS} FROM cows c LEFT JOIN photos p ON p.cow_id = c.id WHERE c.id = ? GROUP BY c.id
             """, (cow_id,)).fetchone()
+            coverage = self._coverage(db, cow_id) if row is not None else {}
         if row is None:
             raise NotFound("Cette vache n'existe plus.")
-        return self._cow(row)
+        return self._cow(row, coverage.get(cow_id))
+
+    def cow_by_number(self, number: str) -> dict | None:
+        number = _clean_number(number)
+        with self.connect() as db:
+            row = db.execute("SELECT id FROM cows WHERE number = ?", (number,)).fetchone()
+        return self.cow(row[0]) if row else None
+
+    def cow_for(self, cow_id: int | None, number: str | None) -> tuple[dict, bool]:
+        """The cow an answer names: `cow_id`, else the cow with tag `number` (created if new), else a new cow without
+        number. Returns (cow, whether it was created)."""
+        if cow_id is not None:
+            return self.cow(cow_id), False
+        if number is not None and (cow := self.cow_by_number(number)) is not None:
+            return cow, False
+        return self.create_cow(number), True
 
     def create_cow(self, number: str | None, name: str | None = None) -> dict:
         number = _clean_number(number) if number is not None else None
@@ -233,18 +323,44 @@ class Library:
         for photo_id in photo_ids:
             self._remove_photo_files(photo_id)
 
-    def photos(self, cow_id: int | None = None) -> list[dict]:
+    def photos(self, cow_id: int | None = None, *, active: bool = False) -> list[dict]:
+        """Herd photos, oldest first. `active` leaves out photos the herd check set aside (see set_aside)."""
         query = f"""
-            SELECT p.id, p.cow_id, {COW_LABEL} AS cow, p.fingerprint, p.width, p.height, p.source, p.created_at, p.box
+            SELECT p.id, p.cow_id, {COW_LABEL} AS cow, p.fingerprint, p.width, p.height, p.source, p.created_at, p.box,
+                   p.origin, p.verified, p.set_aside
             FROM photos p JOIN cows c ON c.id = p.cow_id
         """
+        where = ["p.set_aside = 0"] if active else []
         with self.connect() as db:
-            if cow_id is None:
-                rows = db.execute(query + " ORDER BY p.id")
-            else:
+            if cow_id is not None:
                 self.cow(cow_id)
-                rows = db.execute(query + " WHERE p.cow_id = ? ORDER BY p.id", (cow_id,))
-            return [{**dict(row), "box": None if row["box"] is None else json.loads(row["box"])} for row in rows]
+                where.append("p.cow_id = ?")
+            rows = db.execute(query + (f" WHERE {' AND '.join(where)}" if where else "") + " ORDER BY p.id",
+                              () if cow_id is None else (cow_id,))
+            return [{**dict(row), "box": None if row["box"] is None else json.loads(row["box"]),
+                     "verified": bool(row["verified"]), "set_aside": bool(row["set_aside"])} for row in rows]
+
+    def set_aside(self, photo_ids: Iterable[int]) -> int:
+        """Set aside exactly these photos (photos the operator kept stay in), returning how many changed. Set-aside
+        photos stay with their cow but count for nothing: recognition, calibration and training leave them out."""
+        chosen = sorted(set(photo_ids))
+        with self.connect() as db:
+            marks = ",".join("?" * len(chosen))
+            flagged = f"id IN ({marks})" if chosen else "0"
+            return db.execute(f"UPDATE photos SET set_aside = ({flagged} AND verified = 0) "
+                              f"WHERE set_aside != ({flagged} AND verified = 0)", chosen + chosen).rowcount
+
+    def keep_photo(self, photo_id: int) -> None:
+        """The operator checked this photo: it is her, never to be set aside again."""
+        with self.connect() as db:
+            if db.execute("UPDATE photos SET verified = 1, set_aside = 0 WHERE id = ?", (photo_id,)).rowcount == 0:
+                raise NotFound("Cette photo n'existe plus.")
+
+    def confirmed_since(self, moment: str) -> int:
+        """Photos confirmed (by the operator or by two readings of an ear tag) since `moment` (ISO time)."""
+        with self.connect() as db:
+            return db.execute(f"SELECT COUNT(*) FROM photos WHERE origin IN ({','.join('?' * len(CONFIRMED))}) "
+                              "AND created_at >= ? AND set_aside = 0", (*CONFIRMED, moment)).fetchone()[0]
 
     def set_box(self, photo_id: int, box: list[int]) -> None:
         """Record where the cow is in a photo ([] when none was found) and drop embeddings of the old framing."""
@@ -258,10 +374,12 @@ class Library:
             image = source.convert("RGB")
         return image.crop(tuple(photo["box"])) if photo["box"] else image
 
-    def add_photo(self, cow_id: int, image: Image.Image, source: str, box: list[int] | None = None) -> dict | None:
+    def add_photo(self, cow_id: int, image: Image.Image, source: str, box: list[int] | None = None,
+                  origin: str | None = None) -> dict | None:
         """Store a normalized photo. Returns None when the exact image is already in the herd.
 
-        `box` is where the cow is ([] when no cow was found); None leaves it to be located later.
+        `box` is where the cow is ([] when no cow was found); None leaves it to be located later. `origin` is one of
+        ORIGINS.
         """
         files: tuple[Path, ...] = ()
         try:
@@ -269,10 +387,10 @@ class Library:
                 if db.execute("SELECT 1 FROM cows WHERE id = ?", (cow_id,)).fetchone() is None:
                     raise NotFound("Cette vache n'existe plus.")
                 inserted = db.execute("""
-                    INSERT INTO photos (cow_id, fingerprint, width, height, source, created_at, box)
-                    VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (fingerprint) DO NOTHING
+                    INSERT INTO photos (cow_id, fingerprint, width, height, source, created_at, box, origin)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (fingerprint) DO NOTHING
                 """, (cow_id, fingerprint(image), image.width, image.height, source, _now(),
-                      None if box is None else json.dumps(box)))
+                      None if box is None else json.dumps(box), origin))
                 if inserted.rowcount == 0:
                     return None
                 photo_id = inserted.lastrowid
@@ -286,38 +404,42 @@ class Library:
                 path.unlink(missing_ok=True)
             raise
         return {"id": photo_id, "cow_id": cow_id, "width": image.width, "height": image.height, "source": source,
-                "box": box}
+                "box": box, "origin": origin}
 
-    def enroll(self, cow_id: int | None, views: list[tuple[Image.Image, str]]) -> dict:
+    def enroll(self, cow_id: int | None, views: list[tuple[Image.Image, str]], origin: str | None = None) -> dict:
         """Store cropped views of one cow as its photos; `cow_id` None makes them a new, unnamed cow.
 
-        A new cow whose views are all already in the herd is not kept: then "cow" is None.
+        A new cow whose views are all already in the herd is not kept: then "cow" is None. "photos" lists the ids
+        added, so that an answer can be undone.
         """
         created = cow_id is None
         if created:
             cow_id = self.create_cow(None)["id"]
-        added = duplicates = 0
+        added, duplicates = [], 0
         try:
             for image, source in views:
                 # Each view is already cropped to its cow, so the whole image is the cow.
-                if self.add_photo(cow_id, image, source, [0, 0, image.width, image.height]) is None:
+                photo = self.add_photo(cow_id, image, source, [0, 0, image.width, image.height], origin)
+                if photo is None:
                     duplicates += 1
                 else:
-                    added += 1
+                    added.append(photo["id"])
         except BaseException:
             if created:
                 self.delete_cow(cow_id)
             raise
         if created and not added:
             self.delete_cow(cow_id)
-            return {"cow": None, "added": 0, "duplicates": duplicates}
-        return {"cow": self.cow(cow_id), "added": added, "duplicates": duplicates}
+            return {"cow": None, "added": 0, "duplicates": duplicates, "photos": []}
+        return {"cow": self.cow(cow_id), "added": len(added), "duplicates": duplicates, "photos": added}
 
     def move_photo(self, photo_id: int, cow_id: int) -> None:
+        """Give a photo to the cow it shows: the operator says so, so it is never set aside afterwards."""
         with self.connect() as db:
             if db.execute("SELECT 1 FROM cows WHERE id = ?", (cow_id,)).fetchone() is None:
                 raise NotFound("Cette vache n'existe plus.")
-            if db.execute("UPDATE photos SET cow_id = ? WHERE id = ?", (cow_id, photo_id)).rowcount == 0:
+            if db.execute("UPDATE photos SET cow_id = ?, verified = 1, set_aside = 0 WHERE id = ?",
+                          (cow_id, photo_id)).rowcount == 0:
                 raise NotFound("Cette photo n'existe plus.")
 
     def delete_photo(self, photo_id: int) -> None:
@@ -332,6 +454,117 @@ class Library:
     def _remove_photo_files(self, photo_id: int) -> None:
         self.photo_path(photo_id).unlink(missing_ok=True)
         self.photo_path(photo_id, thumbnail=True).unlink(missing_ok=True)
+
+    # Cows waiting to be identified ("À identifier"): the views of a cow a census could not settle, kept with the
+    # readings of her ear tag until the operator says which cow she is.
+    def pending_path(self, view_id: int, thumbnail: bool = False) -> Path:
+        return self.pending_dir / f"{view_id}{'_thumb' if thumbnail else ''}.jpg"
+
+    def add_pending(self, source: str, views: list[tuple[bytes | Image.Image, str]], *, reason: str | None,
+                    reads: list[dict], model_id: str | None, vector: np.ndarray | None) -> dict:
+        """Queue a cow. `views` are JPEG files (or images); `reads` are her ear-tag readings ({"view": the view read,
+        "number", "score", "good"}, see eartags.decide)."""
+        with self.connect() as db:
+            pending_id = db.execute(
+                "INSERT INTO pending (source, created_at, reason, tags, model_id, vector) VALUES (?, ?, ?, ?, ?, ?)",
+                (source, _now(), reason, json.dumps({"reads": []}), model_id,
+                 None if vector is None else vector.astype("<f4").tobytes())).lastrowid
+        self.extend_pending(pending_id, views, reads)
+        return self.pending_item(pending_id)
+
+    def extend_pending(self, pending_id: int, views: list[tuple[bytes | Image.Image, str]], reads: list[dict] = (),
+                       vector: np.ndarray | None = None, model_id: str | None = None) -> None:
+        """Add views of a queued cow seen again (PENDING_VIEWS at most), their tag readings, and her embedding, now
+        averaged over both sightings. JPEG views are stored as they are: identified later, they give the same herd
+        photos as a census that recognized her would have."""
+        written: list[Path] = []
+        try:
+            with self.connect() as db:
+                row = db.execute("SELECT tags, model_id, vector FROM pending WHERE id = ?", (pending_id,)).fetchone()
+                if row is None:
+                    raise NotFound("Cette vache a déjà été identifiée.")
+                ids = []
+                kept = db.execute("SELECT COUNT(*) FROM pending_views WHERE pending_id = ?", (pending_id,)).fetchone()[0]
+                for view, source in views[:max(0, PENDING_VIEWS - kept)]:
+                    if isinstance(view, Image.Image):
+                        with BytesIO() as buffer:
+                            view.save(buffer, format="JPEG", quality=95)
+                            view = buffer.getvalue()
+                    with Image.open(BytesIO(view)) as image:
+                        thumbnail = image.convert("RGB")
+                    view_id = db.execute("INSERT INTO pending_views (pending_id, source, width, height) VALUES (?, ?, ?, ?)",
+                                         (pending_id, source, thumbnail.width, thumbnail.height)).lastrowid
+                    ids.append(view_id)
+                    written += [self.pending_path(view_id), self.pending_path(view_id, thumbnail=True)]
+                    written[-2].write_bytes(view)
+                    thumbnail.thumbnail((320, 320))
+                    thumbnail.save(written[-1], quality=85)
+                tags = json.loads(row["tags"])
+                # Readings name the view they were made on within this sighting: keep sightings apart.
+                sighting = uuid4().hex[:8]
+                tags["reads"] += [{**read, "view": f"{sighting}:{read['view']}"} for read in reads]
+                if vector is not None and row["vector"] is not None and row["model_id"] == model_id:
+                    vector = vector + np.frombuffer(row["vector"], dtype="<f4")
+                    vector = vector / max(float(np.linalg.norm(vector)), 1e-8)
+                db.execute("UPDATE pending SET tags = ?, model_id = COALESCE(?, model_id), vector = COALESCE(?, vector) "
+                           "WHERE id = ?", (json.dumps(tags), model_id if vector is not None else None,
+                                            None if vector is None else vector.astype("<f4").tobytes(), pending_id))
+        except BaseException:
+            for path in written:
+                path.unlink(missing_ok=True)
+            raise
+
+    def _pending(self, db: sqlite3.Connection, row: sqlite3.Row) -> dict:
+        views = db.execute("SELECT id, source, width, height FROM pending_views WHERE pending_id = ? ORDER BY id",
+                           (row["id"],)).fetchall()
+        return {"id": row["id"], "source": row["source"], "created_at": row["created_at"], "reason": row["reason"],
+                "reads": json.loads(row["tags"])["reads"], "model_id": row["model_id"],
+                "views": [dict(view) for view in views]}
+
+    def pending_items(self) -> list[dict]:
+        with self.connect() as db:
+            return [self._pending(db, row) for row in db.execute("SELECT * FROM pending ORDER BY id")]
+
+    def pending_item(self, pending_id: int) -> dict:
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM pending WHERE id = ?", (pending_id,)).fetchone()
+            if row is None:
+                raise NotFound("Cette vache a déjà été identifiée.")
+            return self._pending(db, row)
+
+    def pending_count(self) -> int:
+        with self.connect() as db:
+            return db.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
+
+    def pending_vectors(self, model_id: str) -> dict[int, np.ndarray]:
+        """The embedding of each queued cow computed with `model_id` (cows queued with another model are missing)."""
+        with self.connect() as db:
+            rows = db.execute("SELECT id, vector FROM pending WHERE model_id = ? AND vector IS NOT NULL", (model_id,))
+            return {row["id"]: np.frombuffer(row["vector"], dtype="<f4") for row in rows}
+
+    def set_pending_vector(self, pending_id: int, model_id: str, vector: np.ndarray) -> None:
+        with self.connect() as db:
+            db.execute("UPDATE pending SET model_id = ?, vector = ? WHERE id = ?",
+                       (model_id, vector.astype("<f4").tobytes(), pending_id))
+
+    def pending_images(self, item: dict, keep: Iterable[int] | None = None) -> list[tuple[Image.Image, str]]:
+        """The views of a queued cow (only those in `keep` when given)."""
+        chosen = None if keep is None else set(keep)
+        images = []
+        for view in item["views"]:
+            if chosen is None or view["id"] in chosen:
+                with Image.open(self.pending_path(view["id"])) as source:
+                    images.append((source.convert("RGB"), view["source"]))
+        return images
+
+    def delete_pending(self, pending_id: int) -> None:
+        with self.connect() as db:
+            views = [row[0] for row in db.execute("SELECT id FROM pending_views WHERE pending_id = ?", (pending_id,))]
+            if db.execute("DELETE FROM pending WHERE id = ?", (pending_id,)).rowcount == 0:
+                raise NotFound("Cette vache a déjà été identifiée.")
+        for view_id in views:
+            self.pending_path(view_id).unlink(missing_ok=True)
+            self.pending_path(view_id, thumbnail=True).unlink(missing_ok=True)
 
     def models(self) -> list[dict]:
         with self.connect() as db:

@@ -292,6 +292,37 @@ input[type="range"]:focus-visible { outline: 2px solid var(--accent); }
 .live-cow strong { font-size: 19px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .live-cow:not(.known) strong { color: var(--muted); }
 .live-cow.away { opacity: 0.5; }
+.live-flip {
+  position: absolute; top: 10px; right: 10px; display: grid; place-items: center; width: 42px; height: 42px; padding: 0;
+  border: 0; border-radius: 50%; background: rgba(0, 0, 0, 0.55); color: #fff; cursor: pointer;
+}
+.live-flip svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.live-stage.idle .live-flip { display: none; }
+/* The answer for the cow in front of the camera, readable at arm's length. */
+.barn-answer {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px 16px;
+  margin: 10px 2px 8px; padding: 16px 18px; border: 1px solid var(--edge); border-radius: 16px; background: var(--raised);
+  animation: appear 0.18s var(--ease);
+}
+.barn-answer > .caption, .barn-answer > .milk-status { grid-column: 1 / -1; justify-self: start; }
+.barn-name { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.barn-name strong { font-size: 36px; line-height: 1.05; font-weight: 750; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+.barn-name span { overflow: hidden; color: var(--muted); font-size: 18px; text-overflow: ellipsis; white-space: nowrap; }
+.barn-answer:not(.known) .barn-name strong { color: var(--muted); font-size: 28px; }
+.barn-answer.known { border-color: rgba(40, 167, 69, 0.5); }
+.barn-answer.alert { border-color: #c86d16; background: #fff6ea; }
+.barn-link { font-size: 15px; font-weight: 600; white-space: nowrap; }
+.mode-switch button { padding-inline: 14px; white-space: nowrap; }
+.hero.compact { flex-wrap: nowrap; align-items: center; padding: 18px 0 14px; }
+.hero.compact h1 { font-size: 30px; letter-spacing: -0.03em; }
+
+/* Expert settings: only on the PC running Vache ID, folded away under the results' entry point. */
+details.expert { margin-bottom: 20px; padding: 0; }
+.expert > summary { display: flex; align-items: baseline; gap: 4px; margin: 0; padding: 14px 24px; color: var(--text); }
+.expert > summary .caption { font-weight: 400; }
+.expert[open] > summary { border-bottom: 1px solid var(--edge); }
+.expert .toolbar { margin: 0; padding: 18px 24px 0; }
+.live-card + .card, .live-card + details { margin-top: 0; }
 
 .decision { display: flex; flex-direction: column; gap: 14px; }
 .eyebrow { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
@@ -304,6 +335,45 @@ input[type="range"]:focus-visible { outline: 2px solid var(--accent); }
 .bar-threshold { position: absolute; top: -5px; bottom: -5px; left: var(--threshold, 60%); width: 2px; margin-left: -1px; border-radius: 1px; background: var(--text); transition: left 0.08s linear; }
 .enroll { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; padding-top: 18px; border-top: 1px solid var(--line); }
 .enroll select, .enroll input { flex: 1; }
+.verdict-meta { gap: 12px; }
+
+/* The milk answer: green when the milk can go to the tank, orange (like the udder diagram) when it cannot. */
+.milk-status { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; padding: 5px 12px; border-radius: 10px; font-size: 14px; }
+.milk-status.ok { background: rgba(40, 167, 69, 0.12); color: #1d6b31; }
+.milk-status.alert { background: #ffe5bf; color: #713709; box-shadow: inset 0 0 0 1px #c86d16; }
+.milk-status.large { padding: 8px 14px; border-radius: 12px; font-size: 17px; }
+.milk-copy { font-size: 12px; font-weight: 500; opacity: 0.8; }
+.decision .tag-chip { align-self: flex-start; }
+
+/* Which cow is it: a few candidates with their photo, her tag number typed in, a new cow, or later. */
+.question { display: grid; gap: 14px; }
+.question-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.candidates { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 10px; }
+.candidate {
+  display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 6px 6px 10px; border: 1px solid var(--edge);
+  border-radius: 16px; background: var(--raised); color: var(--text); font: inherit; text-align: left; cursor: pointer;
+  transition: border-color 0.15s var(--ease), box-shadow 0.15s var(--ease), transform 0.08s var(--ease);
+}
+.candidate:hover { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(9, 98, 79, 0.12); }
+.candidate:active { transform: scale(0.98); }
+.candidate img, .candidate-thumb { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 11px; background: var(--inset); margin-bottom: 4px; }
+.candidate-name {
+  display: -webkit-box; padding: 0 4px; overflow: hidden; font-size: 16px; font-weight: 650; line-height: 1.25;
+  overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;
+}
+.candidate-detail { padding: 0 4px; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.candidate.tagged { border-color: var(--accent); }
+.candidate.tagged .candidate-detail { color: var(--accent); font-weight: 600; }
+.question-number { display: flex; gap: 8px; max-width: 360px; }
+.question-number input { flex: 1; }
+.question-actions { gap: 4px 10px; }
+.tag-chip { display: inline-flex; align-items: center; gap: 7px; padding: 4px 11px; border-radius: 999px; background: #fff3c4; color: #634700; font-size: 13px; font-weight: 600; }
+.tag-chip::before { content: ""; width: 9px; height: 12px; border-radius: 3px 3px 5px 5px; background: #f2c200; box-shadow: inset 0 0 0 1.5px rgba(0, 0, 0, 0.22); }
+.tag-chip.warn { background: rgba(227, 0, 0, 0.08); color: var(--red); }
+.tag-chip.warn::before { background: var(--red); }
+.answered { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 10px 14px; border-radius: 12px; background: rgba(40, 167, 69, 0.1); color: #1d6b31; font-size: 15px; font-weight: 500; }
+.answered::before { content: "✓"; font-weight: 700; }
+.answered .button.plain { padding-block: 0; min-height: 0; }
 
 .matches { display: flex; flex-direction: column; gap: 6px; }
 .match { display: flex; gap: 14px; align-items: center; padding: 8px; margin: 0 -8px; border-radius: 14px; color: inherit; transition: background 0.2s; }
@@ -390,10 +460,7 @@ input[type="range"]:focus-visible { outline: 2px solid var(--accent); }
 .profile-fields input[type="date"] { min-width: 150px; }
 .profile-fields input[type="number"] { width: 100px; }
 .profile-fields .row { flex-wrap: wrap; }
-.cow-summary { display: grid; gap: 6px; padding: 12px; margin: 10px 0; border: 1px solid var(--edge); border-radius: 14px; background: var(--raised); }
-.cow-summary.compact { margin: 6px 0 0; font-size: 13px; }
-.cow-summary.compact strong, .udder-quarter strong { font-size: inherit; }
-.cow-summary .row { flex-wrap: wrap; }
+.udder-quarter strong { font-size: inherit; }
 .udder { width: min(100%, 330px); }
 .udder-front { text-align: center; color: var(--muted); font-size: 12px; font-weight: 700; margin-bottom: 4px; }
 .udder-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
@@ -413,7 +480,7 @@ input[type="range"]:focus-visible { outline: 2px solid var(--accent); }
 .udder-quarter.excluded .udder-status { font-weight: 700; }
 button.udder-quarter { cursor: pointer; }
 .udder-quarter[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--accent); }
-.live-cow .cow-summary { max-width: 330px; }
+.live-cow .milk-status { margin-top: 4px; }
 .inline-form { display: flex; gap: 10px; max-width: 420px; margin: -12px 0 24px; }
 .inline-form input, .inline-form select { flex: 1; }
 .unnamed-title { color: var(--muted); }
@@ -434,8 +501,54 @@ button.udder-quarter { cursor: pointer; }
 .census-cow img, .census-thumb { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 12px; background: var(--inset); margin-bottom: 4px; }
 .census-cow strong { font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .census-cow .caption { line-height: 1.35; }
-.census-cow.created img { outline: 3px solid var(--blue); outline-offset: -3px; }
+.census-cow.tag img { outline: 3px solid var(--green); outline-offset: -3px; }
+.census-cow.queued img { outline: 3px solid var(--orange); outline-offset: -3px; }
 .census-cow.skipped { opacity: 0.55; }
+
+/* Cows a census could not settle, waiting for the operator. */
+.queue, .missions { margin-bottom: 24px; scroll-margin-top: calc(74px + env(safe-area-inset-top)); }
+.card-head h2 .count {
+  display: inline-grid; place-items: center; min-width: 26px; height: 26px; padding: 0 8px; margin-left: 2px;
+  border-radius: 999px; background: var(--accent); color: var(--on-accent); font-size: 14px; vertical-align: 3px;
+}
+.queue-items { display: grid; gap: 14px; }
+.queue-item { display: grid; gap: 12px; padding: 16px; border: 1px solid var(--edge); border-radius: 16px; background: var(--raised); }
+.queue-views { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: thin; }
+.queue-view { position: relative; flex: none; padding: 0; border: 0; border-radius: 12px; background: none; cursor: pointer; }
+.queue-view img { width: 84px; height: 84px; border-radius: 12px; object-fit: cover; background: var(--inset); transition: opacity 0.15s, filter 0.15s; }
+.queue-view.off img { opacity: 0.3; filter: grayscale(1); }
+.queue-view.off::after { content: "×"; position: absolute; inset: 0; display: grid; place-items: center; color: var(--text); font-size: 30px; font-weight: 300; }
+
+/* What to film next. */
+.missions > .chips { margin-bottom: 4px; }
+.chip.mission { background: var(--fill-strong); color: var(--text); font-weight: 500; }
+.chip.mission:is(.none, .few) { background: rgba(227, 0, 0, 0.08); color: var(--red); }
+.chip.mission.one_day { background: rgba(0, 113, 227, 0.1); color: var(--blue); }
+.chip.mission.set_aside { background: rgba(255, 149, 0, 0.16); color: #8a4b00; }
+.mission-rows { list-style: none; display: grid; gap: 2px; margin: 10px 0 0; padding: 0; }
+.mission-row { display: grid; grid-template-columns: 42px minmax(0, 1fr) 12px; gap: 12px; align-items: center; margin: 0 -8px; padding: 8px; border-radius: 12px; color: var(--text); }
+.mission-row:hover { background: var(--fill); text-decoration: none; }
+.mission-row img, .mission-thumb { width: 42px; height: 42px; border-radius: 10px; object-fit: cover; background: var(--fill-strong); }
+.mission-thumb { display: grid; place-items: center; color: var(--faint); }
+.mission-body { display: grid; gap: 1px; min-width: 0; }
+.mission-chevron { color: var(--muted); font-size: 22px; text-align: end; }
+.missions > .button.plain { margin-top: 6px; padding-left: 0; }
+.coverage { display: grid; gap: 12px; margin-bottom: 24px; }
+.coverage:empty { display: none; }
+.coverage-line { display: flex; flex-wrap: wrap; gap: 6px; }
+.coverage-line span { padding: 4px 12px; border-radius: 999px; background: var(--fill-strong); font-size: 14px; font-weight: 500; }
+.mission-list { list-style: none; display: grid; gap: 8px; margin: 0; padding: 0; }
+.mission-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; color: var(--muted); font-size: 15px; }
+.photo.set-aside img { opacity: 0.6; outline: 3px dashed var(--orange); outline-offset: -3px; }
+.photo.set-aside figcaption { color: #8a4b00; }
+.photo > .button { margin-top: 6px; }
+
+/* Retraining, suggested on the PC once enough cows were confirmed. */
+.suggestion { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px 24px; margin-bottom: 20px; }
+.suggestion-body { display: grid; gap: 4px; max-width: 640px; }
+.suggestion .progress-block { width: min(100%, 260px); }
+.pill.suggested { background: rgba(9, 98, 79, 0.1); color: var(--accent); font-weight: 600; }
+.calibration .button.plain { min-height: 0; padding: 0; }
 
 .health-list { display: flex; flex-direction: column; gap: 14px; margin-top: 12px; }
 .health-cow { display: flex; align-items: flex-start; gap: 12px; color: inherit; }
@@ -652,6 +765,16 @@ details[open] summary::after { transform: rotate(90deg); }
   .verdict { font-size: 34px; }
   .enroll .row { flex-direction: column; align-items: stretch; }
   .enroll select, .enroll input { flex: none; }
+  .candidates { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .question-number { max-width: none; }
+  .barn-answer { margin-inline: 0; padding: 14px 16px; }
+  .barn-name strong { font-size: 32px; }
+  .queue-item { padding: 12px; }
+  .queue-view img { width: 72px; height: 72px; }
+  .suggestion .button { width: 100%; }
+  details.expert { margin-bottom: 14px; }
+  .expert > summary { padding: 12px 18px; }
+  .expert .toolbar { padding: 16px 18px 0; }
   .fingerprint-tools .segmented { min-width: 0; width: 100%; }
   .readout { flex-direction: column; gap: 6px; }
   .stat-value { font-size: 24px; }
@@ -712,6 +835,10 @@ details[open] summary::after { transform: rotate(90deg); }
   .herd-row:hover { background: none; }
   .herd-row:active { background: var(--fill); }
   .match:active { background: var(--raised); }
+  .candidate:hover { border-color: var(--edge); box-shadow: none; }
+  .candidate:active { border-color: var(--accent); }
+  .mission-row:hover { background: none; }
+  .mission-row:active { background: var(--fill); }
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -745,6 +872,12 @@ details[open] summary::after { transform: rotate(90deg); }
   .live-icon { background: #393939; border-color: var(--line); }
   .live-cover .button.primary { background: #ededed; color: #161616; }
   .live-cover .button:focus-visible { outline-color: #ededed; }
+  .milk-status.ok, .answered { background: rgba(124, 219, 144, 0.14); color: var(--green); }
+  .milk-status.alert { background: rgba(255, 149, 0, 0.18); color: #ffbc65; box-shadow: inset 0 0 0 1px #c86d16; }
+  .tag-chip { background: rgba(242, 194, 0, 0.16); color: #ffd866; }
+  .barn-answer.alert { background: rgba(255, 149, 0, 0.1); }
+  .chip.mission.set_aside, .photo.set-aside figcaption { color: #ffbc65; }
+  .candidate:hover { box-shadow: 0 0 0 3px rgba(154, 198, 255, 0.18); }
   @media (hover: none) {
     .dropzone:hover:not(.dragging) { background: var(--surface); }
   }
