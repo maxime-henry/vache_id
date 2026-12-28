@@ -2,7 +2,7 @@ import json
 import sqlite3
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image
 
 from vache_id.media import fingerprint
+from vache_id.tags import VIEWS, infer_view
 
 COW_TABLE = """(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -29,7 +30,8 @@ CREATE TABLE IF NOT EXISTS photos (
     height INTEGER NOT NULL,
     source TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    box TEXT
+    box TEXT,
+    view TEXT NOT NULL DEFAULT 'unknown'
 );
 CREATE TABLE IF NOT EXISTS models (
     id TEXT PRIMARY KEY,
@@ -49,7 +51,32 @@ CREATE TABLE IF NOT EXISTS embeddings (
     PRIMARY KEY (model_id, photo_id)
 );
 CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS visits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cow_id INTEGER REFERENCES cows(id) ON DELETE SET NULL,
+    model_id TEXT,
+    score REAL,
+    outcome TEXT NOT NULL,
+    source TEXT NOT NULL,
+    tag_number TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS confirmations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cow_id INTEGER NOT NULL REFERENCES cows(id) ON DELETE CASCADE,
+    day TEXT NOT NULL,
+    score REAL,
+    created_at TEXT NOT NULL,
+    UNIQUE (cow_id, day)
+);
 """
+OUTCOMES = ("known", "unsure", "unknown", "confirmed", "rejected")
+SOURCES = ("barn", "recognize", "census", "live")
+# Preferences that follow what the operator confirmed: since the last calibration and the last training.
+PENDING_RECALIBRATE = "learning_pending_recalibrate"
+CONFIRMED_SINCE_TRAIN = "learning_confirmed_since_train"
+AUTO_RETRAIN_THRESHOLD = "auto_retrain_threshold"
+AUTO_RETRAIN = 30
 UNNAMED = "Sans numéro #"
 NUMBER_LABEL = f"COALESCE(c.number, '{UNNAMED}' || c.id)"
 COW_LABEL = f"{NUMBER_LABEL} || COALESCE(' · ' || c.name, '')"
@@ -96,9 +123,21 @@ class Library:
         self.path = root / "library.sqlite3"
         with self.connect() as db:
             db.executescript(SCHEMA)
-            if "box" not in {row["name"] for row in db.execute("PRAGMA table_info(photos)")}:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(photos)")}
+            if "box" not in columns:
                 db.execute("ALTER TABLE photos ADD COLUMN box TEXT")
+            if "view" not in columns:
+                db.execute("ALTER TABLE photos ADD COLUMN view TEXT NOT NULL DEFAULT 'unknown'")
+                self._infer_views(db)
         self._migrate_cows()
+
+    @staticmethod
+    def _infer_views(db: sqlite3.Connection, photo_id: int | None = None) -> None:
+        """Guess from their boxes the view of herd photos stored without one (all of them, or `photo_id`)."""
+        query = "SELECT id, width, height, box FROM photos WHERE box IS NOT NULL AND view = 'unknown'"
+        rows = db.execute(query) if photo_id is None else db.execute(query + " AND id = ?", (photo_id,))
+        db.executemany("UPDATE photos SET view = ? WHERE id = ?", [
+            (infer_view(json.loads(row["box"]), (row["width"], row["height"])), row["id"]) for row in rows.fetchall()])
 
     def _migrate_cows(self) -> None:
         with self.connect() as db:
@@ -220,6 +259,9 @@ class Library:
         for teat, end in json.loads(source["milk_exclusions"]).items():
             exclusions[teat] = max(end, exclusions.get(teat, end))
         db.execute("UPDATE photos SET cow_id = ? WHERE cow_id = ?", (into, cow_id))
+        db.execute("UPDATE visits SET cow_id = ? WHERE cow_id = ?", (into, cow_id))
+        # Confirmed under both records on one day: one confirmation is enough, the other goes with the record.
+        db.execute("UPDATE OR IGNORE confirmations SET cow_id = ? WHERE cow_id = ?", (into, cow_id))
         db.execute("DELETE FROM cows WHERE id = ?", (cow_id,))
         db.execute("UPDATE cows SET number = COALESCE(number, ?), name = COALESCE(name, ?), birth_date = COALESCE(birth_date, ?), "
                    "milk_exclusions = ? WHERE id = ?",
@@ -235,7 +277,8 @@ class Library:
 
     def photos(self, cow_id: int | None = None) -> list[dict]:
         query = f"""
-            SELECT p.id, p.cow_id, {COW_LABEL} AS cow, p.fingerprint, p.width, p.height, p.source, p.created_at, p.box
+            SELECT p.id, p.cow_id, {COW_LABEL} AS cow, p.fingerprint, p.width, p.height, p.source, p.created_at, p.box,
+                   p.view
             FROM photos p JOIN cows c ON c.id = p.cow_id
         """
         with self.connect() as db:
@@ -251,6 +294,14 @@ class Library:
         with self.connect() as db:
             db.execute("UPDATE photos SET box = ? WHERE id = ?", (json.dumps(box), photo_id))
             db.execute("DELETE FROM embeddings WHERE photo_id = ?", (photo_id,))
+            self._infer_views(db, photo_id)
+
+    def set_photo_view(self, photo_id: int, view: str) -> None:
+        if view not in VIEWS:
+            raise LibraryError("La vue doit être « face », « flank » ou « unknown ».")
+        with self.connect() as db:
+            if db.execute("UPDATE photos SET view = ? WHERE id = ?", (view, photo_id)).rowcount == 0:
+                raise NotFound("Cette photo n'existe plus.")
 
     def photo_image(self, photo: dict) -> Image.Image:
         """The photo cropped to its cow, or whole when no cow was located."""
@@ -269,10 +320,10 @@ class Library:
                 if db.execute("SELECT 1 FROM cows WHERE id = ?", (cow_id,)).fetchone() is None:
                     raise NotFound("Cette vache n'existe plus.")
                 inserted = db.execute("""
-                    INSERT INTO photos (cow_id, fingerprint, width, height, source, created_at, box)
-                    VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (fingerprint) DO NOTHING
+                    INSERT INTO photos (cow_id, fingerprint, width, height, source, created_at, box, view)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (fingerprint) DO NOTHING
                 """, (cow_id, fingerprint(image), image.width, image.height, source, _now(),
-                      None if box is None else json.dumps(box)))
+                      None if box is None else json.dumps(box), infer_view(box, image.size)))
                 if inserted.rowcount == 0:
                     return None
                 photo_id = inserted.lastrowid
@@ -403,6 +454,99 @@ class Library:
     def set_preference(self, key: str, value: str) -> None:
         with self.connect() as db:
             db.execute("INSERT OR REPLACE INTO preferences VALUES (?, ?)", (key, value))
+
+    def add_visit(self, cow_id: int | None, outcome: str, source: str, *, model_id: str | None = None,
+                  score: float | None = None, tag_number: str | None = None) -> int:
+        """Log one sighting of a cow (`cow_id` None when nobody knows who she is)."""
+        if outcome not in OUTCOMES or source not in SOURCES:
+            raise ValueError(f"Unknown visit outcome or source: {outcome}, {source}")
+        with self.connect() as db:
+            return db.execute("""
+                INSERT INTO visits (cow_id, model_id, score, outcome, source, tag_number, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (cow_id, model_id, score, outcome, source, tag_number, _now())).lastrowid
+
+    def confirm_match(self, cow_id: int, day: str, score: float | None = None) -> dict:
+        """Record that the operator saw this cow on `day` (YYYY-MM-DD): once per cow and day.
+
+        Every confirmation asks for a new calibration; each new one also counts towards the next training.
+        """
+        day = date.fromisoformat(day).isoformat()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM cows WHERE id = ?", (cow_id,)).fetchone() is None:
+                raise NotFound("Cette vache n'existe plus.")
+            query = "SELECT * FROM confirmations WHERE cow_id = ? AND day = ?"
+            new = db.execute(query, (cow_id, day)).fetchone() is None
+            db.execute("""
+                INSERT INTO confirmations (cow_id, day, score, created_at) VALUES (?, ?, ?, ?)
+                ON CONFLICT (cow_id, day) DO UPDATE SET score = COALESCE(excluded.score, score)
+            """, (cow_id, day, score, _now()))
+            if new:
+                db.execute("INSERT INTO preferences VALUES (?, '1') "
+                           "ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1", (CONFIRMED_SINCE_TRAIN,))
+            db.execute("INSERT OR REPLACE INTO preferences VALUES (?, '1')", (PENDING_RECALIBRATE,))
+            return dict(db.execute(query, (cow_id, day)).fetchone())
+
+    def confirmation_count(self, since_days: int | None = None) -> int:
+        """Confirmations ever made, or for the days from `since_days` days ago on (0: today only)."""
+        since = "" if since_days is None else (datetime.now(UTC).date() - timedelta(days=since_days)).isoformat()
+        with self.connect() as db:
+            return db.execute("SELECT COUNT(*) FROM confirmations WHERE day >= ?", (since,)).fetchone()[0]
+
+    def learning(self) -> dict:
+        """Where learning from the operator's confirmations stands."""
+        since = int(self.preference(CONFIRMED_SINCE_TRAIN) or 0)
+        target = int(self.preference(AUTO_RETRAIN_THRESHOLD) or AUTO_RETRAIN)
+        return {"pending_recalibrate": self.preference(PENDING_RECALIBRATE) == "1", "confirmations_since": since,
+                "auto_retrain_at": target, "retrain_ready": since >= target > 0}
+
+    def recalibrated(self) -> None:
+        self.set_preference(PENDING_RECALIBRATE, "0")
+
+    def trained(self, confirmations: int) -> None:
+        """A training run used the `confirmations` counted when it started: later ones count towards the next."""
+        with self.connect() as db:
+            db.execute("UPDATE preferences SET value = MAX(0, CAST(value AS INTEGER) - ?) WHERE key = ?",
+                       (confirmations, CONFIRMED_SINCE_TRAIN))
+
+    def coverage(self) -> list[dict]:
+        """What the herd photos show of each cow: photos, distinct days, face and flank views, and when she was
+        last seen (photographed, or recognized or confirmed on a visit)."""
+        with self.connect() as db:
+            rows = db.execute(f"""
+                SELECT c.id AS cow_id, {NUMBER_LABEL} AS label, COUNT(p.id) AS photos,
+                       COUNT(DISTINCT substr(p.created_at, 1, 10)) AS days,
+                       COUNT(CASE WHEN p.view = 'face' THEN 1 END) AS face,
+                       COUNT(CASE WHEN p.view = 'flank' THEN 1 END) AS flank,
+                       NULLIF(max(COALESCE(MAX(p.created_at), ''), COALESCE((
+                           SELECT MAX(v.created_at) FROM visits v
+                           WHERE v.cow_id = c.id AND v.outcome IN ('known', 'confirmed')), '')), '') AS last_seen
+                FROM cows c LEFT JOIN photos p ON p.cow_id = c.id
+                GROUP BY c.id ORDER BY c.number IS NULL, length(c.number), c.number, c.id DESC
+            """)
+            return [dict(row) for row in rows]
+
+    def film_tasks(self, limit: int = 20) -> list[dict]:
+        """What to film next to recognize the herd better, the weakest cows first: one suggestion per cow."""
+        tasks = []
+        for cow in self.coverage():
+            if not cow["photos"]:
+                priority, need = 0, "aucune photo, filmez-la de face et de côté"
+            elif cow["photos"] == 1:
+                priority, need = 1, f"une seule photo, filmez {'la tête de face' if cow['flank'] else 'le flanc gauche'}"
+            elif not cow["face"] and not cow["flank"]:
+                priority, need = 2, "vues non identifiées, filmez la tête de face et le flanc gauche"
+            elif not cow["flank"]:
+                priority, need = 3, "aucune vue de côté, filmez le flanc gauche"
+            elif not cow["face"]:
+                priority, need = 4, "aucune vue de face, filmez la tête"
+            elif cow["days"] < 2:
+                priority, need = 5, "vue un seul jour, filmez-la de nouveau un autre jour"
+            else:
+                continue
+            tasks.append((priority, {"cow_id": cow["cow_id"], "label": cow["label"], "text": f"{cow['label']} : {need}"}))
+        return [task for _, task in sorted(tasks, key=lambda item: item[0])[:limit]]
 
     def embeddings(self, model_id: str) -> dict[int, np.ndarray]:
         with self.connect() as db:

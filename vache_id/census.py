@@ -1,4 +1,5 @@
-"""Turn the cows followed in a capture into herd photos: a new cow for each stranger, new views for the known."""
+"""Turn the cows followed in a capture into herd photos: new views for the known, and the views of the others kept
+until the operator says who they are."""
 from dataclasses import dataclass, field
 from io import BytesIO
 
@@ -88,6 +89,10 @@ class Views:
             kept.append(_view(crop, score, source))
             kept.sort(reverse=True)
             del kept[MAX_VIEWS:]
+
+    def discard(self, track: int) -> None:
+        self.good.pop(track, None)
+        self.weak.pop(track, None)
 
     def count(self, track: int) -> int:
         return len(self.good.get(track, []))

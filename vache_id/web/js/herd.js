@@ -2,6 +2,7 @@ import {
   TOUCH, api, busy, button, cowLabel, cowNumberInput, dropTarget, empty, field, filePicker, h, hero,
   keepAwake, localTools, ndjson, numberCow, photoUrl,
   progress, refresh, reveal, revealWhen, score, store, tip, toast, put, waiting } from "./core.js";
+import { confirmSheet } from "./confirm.js";
 import { activeMilkExclusions, cowProfileEditor, profileDate } from "./cow-profile.js";
 
 const UPLOAD_CHUNK = 8;
@@ -117,7 +118,7 @@ function listView(root) {
   const censusAction = h("div", { class: "herd-start-action" });
   const setup = h("section", { class: "card herd-start", "aria-labelledby": "herd-start-title", tabIndex: -1, hidden: true },
     h("h2", { id: "herd-start-title" }, "Recenser le troupeau"),
-    h("p", {}, "Filmez les vaches entières, de côté et d'assez près. Les nouvelles vaches repérées seront ajoutées sans numéro ; vous pourrez saisir leur numéro de boucle ensuite."),
+    h("p", {}, "Filmez les vaches entières, de côté et d'assez près, idéalement en 4K. Les vaches reconnues reçoivent de nouvelles photos ; pour les autres, l’app demande confirmation (C'est 7960 ?) au lieu de créer une fiche toute seule."),
     censusAction);
   const openCensus = button("Recenser", () => {
     setup.hidden = !setup.hidden;
@@ -125,8 +126,11 @@ function listView(root) {
     if (!setup.hidden) setup.focus();
   }, "secondary", { "aria-expanded": "false" });
   const actions = h("div", { class: "row herd-actions" }, newCow, openCensus, films);
+  const tasks = h("div", { class: "herd-tasks" });
+  const learning = h("div", { class: "herd-learning" });
+  const confirmHost = h("div", { class: "confirm-host" });
   const health = h("div", { class: "herd-health" });
-  root.append(header, actions, create, setup, report, directory, health);
+  root.append(header, actions, create, setup, report, tasks, learning, directory, health, confirmHost);
   const navInner = document.querySelector(".nav-inner");
   const nav = navInner.closest(".nav");
   const dock = h("div", { class: "nav-cow-search", hidden: true });
@@ -417,22 +421,21 @@ function listView(root) {
   function renderReport() {
     const run = lastCensus;
     if (!run) return put(report);
-    const created = run.cows.filter((item) => item.action === "created");
+    const asked = run.cows.filter((item) => item.action === "ask" && !item.answered);
     const known = run.cows.filter((item) => item.action === "known");
     const skipped = run.cows.filter((item) => item.action === "skipped");
     const added = known.reduce((sum, item) => sum + item.added, 0);
     const parts = [
-      plural(created.length, "nouvelle vache sans numéro", "nouvelles vaches sans numéro"),
       `${plural(known.length, "vache reconnue", "vaches reconnues")}${added ? ` (+${plural(added, "photo", "photos")})` : ""}`,
+      asked.length ? plural(asked.length, "à confirmer", "à confirmer") : null,
       skipped.length ? plural(skipped.length, "ignorée", "ignorées") : null,
     ].filter(Boolean);
     slots.stage = h("div", { class: "stage-line", role: "status" });
     put(report, h("section", { class: "card census" },
       h("div", { class: "card-head" },
         h("h2", {}, run.done ? (run.error ? "Recensement interrompu" : "Recensement terminé") : "Recensement en cours",
-          tip("Chaque vache repérée est suivie d'une image à l'autre, puis comparée au troupeau avec le modèle « ", run.model.name,
-            " ». Reconnue (score au-dessus du threshold, avec la marge) : ses meilleures vues s'ajoutent à ses photos. Une inconnue devient une vache sans numéro si elle est bien visible (au moins deux bonnes vues pour une vidéo qui fournit plusieurs images). Incertaine ou mal vue : elle est ignorée.",
-            h("br"), h("br"), "Une même vache vue dans plusieurs fichiers n'est enregistrée qu'une fois. Une vidéo est lue sur toute sa longueur : jusqu'à 3 images par seconde, la plus nette de chaque instant (60 au plus). Filmez lentement, bien éclairé ; 1080p suffit.")),
+          tip("Chaque vache est suivie puis comparée au troupeau (moyenne de ses 3 meilleures photos). Reconnue : ses vues s'ajoutent. Incertaine ou inconnue : l'app demande « C'est 7960 ? » au lieu de créer une fiche seule. La boucle jaune, quand elle est lue, oriente les candidats.",
+            h("br"), h("br"), "Filmez en pleine résolution quand c'est possible. Une vidéo est lue sur toute sa longueur (jusqu'à 3 images/s, 60 au plus).")),
         run.done ? button("Fermer", () => { lastCensus = null; view.update(); }, "plain small") : slots.stage),
       run.error ? h("p", { class: "notice error", role: "alert" }, run.error) : null,
       run.done && run.pending.length && lastCensus === run
@@ -446,13 +449,8 @@ function listView(root) {
       run.done ? null : h("p", { class: "caption" }, TOUCH
         ? "Gardez cette page ouverte et l'écran allumé jusqu'à la fin : verrouiller le téléphone ou changer d'application interrompt l'envoi."
         : "Gardez cette page ouverte jusqu'à la fin de l'analyse."),
-      run.done && created.length && store.cows.some((cow) => cow.unnamed)
-        ? button("Numéroter les nouvelles vaches", () => {
-          herdFilter = "pending";
-          setQuery("");
-          directory.focus({ preventScroll: true });
-          directory.scrollIntoView({ block: "start" });
-        })
+      run.done && asked.length
+        ? h("p", { class: "notice" }, "Touchez une vache « à confirmer » pour répondre en un tap.")
         : null,
       run.unreadable.map((item) => h("p", { class: "caption" }, `${item.file} : ${item.message}`)),
       run.model.threshold == null && run.cows.length
@@ -462,18 +460,105 @@ function listView(root) {
     renderStage();
   }
 
+  function askCensusCow(item) {
+    if (item.answered) return;
+    confirmSheet(confirmHost, {
+      candidates: item.candidates?.length ? item.candidates : item.matches ?? [],
+      preview: item.preview,
+      capture: item.capture,
+      track: item.track,
+      source: "census",
+      title: item.tag?.number ? `C'est ${item.tag.number} ?` : (item.match ? `C'est ${item.match} ?` : undefined),
+      onNew: async () => {
+        item.answered = true;
+        item.action = "created";
+        await refresh("cows").catch(() => {});
+        view.update();
+        loadLearning();
+      },
+      onDone: async (_result, candidate) => {
+        item.answered = true;
+        item.action = "known";
+        item.cow_id = candidate.cow_id;
+        item.name = candidate.name;
+        await refresh("cows").catch(() => {});
+        view.update();
+        loadLearning();
+      },
+    });
+  }
+
   function censusCow(item) {
     const current = store.cows.find((cow) => cow.id === item.cow_id);
-    const detail = item.action === "created"
-      ? `Nouvelle · ${plural(item.added, "photo", "photos")}`
+    const waitingAsk = item.action === "ask" && !item.answered;
+    const detail = item.action === "created" || (item.answered && item.action === "known" && !current)
+      ? `Nouvelle · confirmée`
       : item.action === "known"
         ? `Reconnue ${score(item.score)} · ${item.added ? `+${plural(item.added, "photo", "photos")}` : "déjà à jour"}`
-        : `${item.reason}${item.match ? ` · proche de ${item.match} (${score(item.score)})` : ""}`;
+        : waitingAsk
+          ? `${item.reason}${item.tag?.number ? ` · boucle ${item.tag.number}` : ""}${item.mixed_tags?.length ? ` · suivi mélangé (${item.mixed_tags.join(", ")})` : ""}`
+          : `${item.reason}${item.match ? ` · proche de ${item.match} (${score(item.score)})` : ""}`;
+    const label = waitingAsk
+      ? (item.tag?.number ? `C'est ${item.tag.number} ?` : item.match ? `C'est ${item.match} ?` : "À confirmer")
+      : item.action === "skipped" ? "Ignorée" : current ? cowLabel(current) : item.name;
+    if (waitingAsk) {
+      return h("button", {
+        type: "button", class: "census-cow ask", title: item.file, onClick: () => askCensusCow(item),
+      },
+        item.preview ? h("img", { src: `data:image/jpeg;base64,${item.preview}`, alt: "" }) : h("span", { class: "census-thumb" }),
+        h("strong", {}, label),
+        h("span", { class: "caption" }, detail));
+    }
     const tag = current ? "a" : "div";
     return h(tag, { class: `census-cow ${item.action}`, href: current ? `#/herd/${current.id}` : null, title: item.file },
       item.preview ? h("img", { src: `data:image/jpeg;base64,${item.preview}`, alt: "" }) : h("span", { class: "census-thumb" }),
-      h("strong", {}, item.action === "skipped" ? "Ignorée" : current ? cowLabel(current) : item.name),
+      h("strong", {}, label),
       h("span", { class: "caption" }, detail));
+  }
+
+  async function loadLearning() {
+    if (store.offline) return put(tasks), put(learning);
+    try {
+      const data = await api("/learning");
+      put(tasks, data.film_tasks?.length
+        ? h("section", { class: "card herd-tasks-card" },
+          h("div", { class: "card-head" },
+            h("h2", {}, "À filmer", tip("Comparez face avec face et flanc avec flanc. Plus une vache a de jours et d’angles, plus la reconnaissance est fiable."))),
+          h("ul", { class: "film-tasks" }, data.film_tasks.map((task) =>
+            h("li", {}, h("a", { href: `#/herd/${task.cow_id}` }, task.text)))))
+        : null);
+      const bits = [];
+      if (data.pending_recalibrate) bits.push("étalonnage à relancer");
+      if (data.retrain_ready) bits.push("assez de confirmations pour réentraîner");
+      else if (data.confirmations_since > 0) {
+        bits.push(`${data.confirmations_since}/${data.auto_retrain_at} confirmations avant réentraînement`);
+      }
+      put(learning, bits.length || localTools()
+        ? h("section", { class: "card" },
+          h("div", { class: "card-head" }, h("h2", {}, "Apprentissage",
+            tip("Chaque confirmation du jour compte. Après un changement, réétalonnez le threshold. Quand assez de confirmations sont accumulées, réentraînez sur le PC."))),
+          bits.length ? h("p", {}, bits.join(" · "), ".") : h("p", { class: "caption" }, "En attente de confirmations."),
+          localTools() ? h("div", { class: "row" },
+            data.pending_recalibrate
+              ? button("Réétalonner", (event) => busy(event.currentTarget, async () => {
+                for await (const step of ndjson("/learning/recalibrate")) {
+                  if (step.type === "recalibrated") {
+                    toast(`Threshold ${step.threshold}.`);
+                    await refresh("models", "modelOptions", "status").catch(() => {});
+                    loadLearning();
+                  }
+                }
+              }), "primary")
+              : null,
+            data.retrain_ready
+              ? h("a", { class: "button secondary", href: "#/train" }, "Réentraîner")
+              : null)
+            : h("p", { class: "caption" }, "Réétalonnage et entraînement : sur le PC (vue expert)."))
+        : null);
+    } catch {
+      put(tasks);
+      put(learning);
+    }
   }
 
   function numberForm(cow) {
@@ -554,6 +639,7 @@ function listView(root) {
   view.update();
   if (store.cows.length) renderCows();
   loadModels();
+  loadLearning();
   refresh("cows").catch((error) => toast(error.message, "error")).finally(() => initial.remove());
   return () => {
     unsubscribe();

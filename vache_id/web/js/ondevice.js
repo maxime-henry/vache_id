@@ -357,6 +357,8 @@ class Recognizer {
     this.tracking = gallery.tracking;
     this.size = gallery.model.image_size;
     this.top = gallery.top_matches;
+    // A herd kept by the phone from before this was sent scored each cow by her best photo.
+    this.matchPhotos = gallery.match_photos ?? 1;
     this.names = gallery.names;
     this.photoIds = gallery.photo_ids;
     this.cowIds = gallery.cow_ids;
@@ -377,18 +379,21 @@ class Recognizer {
     this.index = 0;
   }
 
+  // Each cow scores the mean of her most similar photos, and shows the best one.
   matches(vector) {
     const scores = this.vectors.map((row) => dot(row, vector));
     const order = scores.map((_, row) => row).sort((a, b) => scores[b] - scores[a]);
-    const found = [], seen = new Set();
+    const photos = new Map();
     for (const row of order) {
-      if (found.length === this.top) break;
       const cowId = this.cowIds[row];
-      if (seen.has(cowId)) continue;
-      seen.add(cowId);
-      found.push({ cow_id: cowId, name: this.names[cowId] ?? "?", score: round(scores[row]), photo_id: this.photoIds[row] });
+      if (!photos.has(cowId)) photos.set(cowId, []);
+      if (photos.get(cowId).length < this.matchPhotos) photos.get(cowId).push(row);
     }
-    return found;
+    return [...photos]
+      .map(([cowId, rows]) => ({ cowId, best: rows[0], mean: rows.reduce((sum, row) => sum + scores[row], 0) / rows.length }))
+      .sort((a, b) => b.mean - a.mean)
+      .slice(0, this.top)
+      .map(({ cowId, best, mean }) => ({ cow_id: cowId, name: this.names[cowId] ?? "?", score: round(mean), photo_id: this.photoIds[best] }));
   }
 
   async detect(source, width, height) {

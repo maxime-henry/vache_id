@@ -5,26 +5,21 @@ your computer in a browser-based workspace (interface in French; statistics and 
 learning terms such as threshold, epoch, learning rate, Rank-1 or mAP stay in English).
 Every setting and metric has a **?** badge that explains it on hover (or tap on a phone). You can:
 
-- **Identifier** (identify): use **Photo ou vidéo** to analyze a photo or clip and see the
-  decision and closest herd photos for each cow. Server analysis also shows the fingerprint
-  comparison and embedding map.
-  Or use **En direct** to film with a phone or webcam and see each cow boxed and named
-  continuously. **Prendre une photo** freezes a frame and opens its analysis using the same
-  compute mode as the camera. Under a recognized cow, both modes show her date of birth and
-  the recorded milk exclusions. Offline, this is a cached copy: verify it before milking.
+- **Étable** (barn): iPhone-first camera that opens straight on the herd. One large card answers
+  with the number and milk status (`7960 · lait OK`, or a red exclusion with vibration). When
+  unsure, the app asks **C'est 7960 ?** with photos of the top candidates for a one-tap confirm.
+  Yellow ear tags are read when visible (coat matching fills the gaps). Offline, milk advice is
+  a cached copy: verify it before milking.
+- **Analyser** (identify): detailed photo/video analysis or live boxing with fingerprints and
+  embedding maps on the server. Prefer **Étable** at milking time.
 - **Troupeau** (herd): manage cows by their unique, digits-only ear-tag number, with an optional
-  name. The register shows birth dates, photos and active milk exclusions, with **Sans numéro**
-  and **Lait à écarter** filters. Search by name or number, including from the top bar as
-  you scroll. Existing numeric identifiers keep their leading zeros; text-only identifiers
-  become optional names on records that still need a number. Open a cow's profile to enter
-  her date of birth and select one or more teats whose milk must stay out of the tank.
-  For example, select **ARD** (*arrière droit*)
-  on cow **8034** for **7 days**.
-  Today is day 1, and the displayed end date is included. Each teat has its own end date.
-  Merging duplicate cows keeps the later exclusion date for each teat.
-- **Modèles** (models): add pretrained networks, measure them on your herd and calibrate the match
-  threshold from the score distributions.
-- **Entraînement** (training): fine-tune a model on your herd with live loss and held-out accuracy curves.
+  name, birth dates, milk exclusions, film suggestions (days/angles still missing), and learning
+  status. Census no longer auto-creates cows: it asks for confirmation. Open a cow's profile to
+  set birth date and teats whose milk must stay out of the tank (e.g. **ARD** on **8034** for
+  **7 days**; today is day 1, end date included).
+- **Modèles** / **Entraînement** (expert, PC loopback only): calibrate the decision threshold
+  (tracking keeps its own fixed similarity) and fine-tune. After enough confirmed matches the
+  herd page offers recalibration / retraining.
 
 ## Start
 

@@ -24,7 +24,7 @@ export default function modelsView(root) {
     if (guide.open && !guide.querySelector(".how")) guide.append(howItWorks());
   } }, h("summary", {}, "Comment ça marche"));
   root.append(
-    hero("Modèles", "Partez d'un réseau pré-entraîné, puis faites-en le fine-tuning sur votre troupeau. Chaque modèle garde son propre threshold et son propre index de photos."),
+    hero("Modèles", "Vue expert (PC). Partez d'un réseau pré-entraîné, étalonnez le threshold de décision (le suivi garde sa similarité fixe 0,80), puis fine-tunez. Chaque modèle garde son threshold et son index."),
     list,
     h("h2", { class: "section-title" }, "Ajouter un modèle pré-entraîné",
       tip("Pré-entraîné = déjà entraîné sur des millions d'images génériques. Il sait extraire des features visuelles utiles (formes, textures, motifs) sans rien connaître de vos vaches. Le fine-tuning l'adapte ensuite à votre troupeau.")),

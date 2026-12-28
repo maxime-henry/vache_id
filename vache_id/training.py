@@ -14,7 +14,8 @@ from pydantic import BaseModel, Field
 from torch import nn
 
 from vache_id.engine import Engine, embed
-from vache_id.evaluation import best_per_cow, group_of, retrieval_report, summary, with_unknown_cows
+from vache_id.evaluation import (MATCH_PHOTOS, best_per_cow, group_of, retrieval_report, summary,
+                                 with_unknown_cows)
 from vache_id.library import Library
 from vache_id.networks import TRAIN_SIZE, load_checkpoint, save_checkpoint, train_transform
 
@@ -198,10 +199,11 @@ def run(job: Job, engine: Engine) -> None:
             gallery = embed(net, [images[photo["id"]] for photo in train], device)
             queries = embed(net, [images[photo["id"]] for photo in validation], device)
             report = retrieval_report(queries, np.array([photo["cow_id"] for photo in validation]),
-                                      gallery, train_cows)
+                                      gallery, train_cows, top=MATCH_PHOTOS)
             if unknown:
                 outsiders = embed(net, [images[photo["id"]] for photo in unknown], device)
-                report = with_unknown_cows(report, best_per_cow(outsiders @ gallery.T, train_cows)[1].max(axis=1))
+                scores = best_per_cow(outsiders @ gallery.T, train_cows, MATCH_PHOTOS)[1]
+                report = with_unknown_cows(report, scores.max(axis=1))
             return summary(report)
 
         job.update(phase="Mesure du point de départ")
