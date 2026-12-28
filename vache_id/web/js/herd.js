@@ -468,7 +468,6 @@ function listView(root) {
       capture: item.capture,
       track: item.track,
       source: "census",
-      title: item.tag?.number ? `C'est ${item.tag.number} ?` : (item.match ? `C'est ${item.match} ?` : undefined),
       onNew: async () => {
         item.answered = true;
         item.action = "created";
@@ -499,7 +498,7 @@ function listView(root) {
           ? `${item.reason}${item.tag?.number ? ` · boucle ${item.tag.number}` : ""}${item.mixed_tags?.length ? ` · suivi mélangé (${item.mixed_tags.join(", ")})` : ""}`
           : `${item.reason}${item.match ? ` · proche de ${item.match} (${score(item.score)})` : ""}`;
     const label = waitingAsk
-      ? (item.tag?.number ? `C'est ${item.tag.number} ?` : item.match ? `C'est ${item.match} ?` : "À confirmer")
+      ? (item.candidates?.[0] ? `C'est ${item.candidates[0].name} ?` : "À confirmer")
       : item.action === "skipped" ? "Ignorée" : current ? cowLabel(current) : item.name;
     if (waitingAsk) {
       return h("button", {

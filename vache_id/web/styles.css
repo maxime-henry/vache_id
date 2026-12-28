@@ -750,9 +750,10 @@ details[open] summary::after { transform: rotate(90deg); }
   }
 }
 /* Barn mode: full-bleed camera, one big answer card. */
-body.on-barn .nav { background: rgba(12, 12, 14, 0.72); border-bottom-color: transparent; backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
+/* No backdrop-filter here: it would make the bar the frame of the phone's fixed bottom tabs and pull them to the top. */
+body.on-barn .nav { background: #0c0c0e; border-bottom-color: #2c2c2e; }
 body.on-barn .brand, body.on-barn .tabs a { color: rgba(255, 255, 255, 0.72); }
-body.on-barn .tabs a.active { background: rgba(255, 255, 255, 0.14); color: #fff; }
+body.on-barn .tabs a:is(.active, :hover, :active) { background: rgba(255, 255, 255, 0.14); color: #fff; }
 body.on-barn .brand-logo { background: #fff; color: #111; }
 body.on-barn .offline-banner { margin-top: 8px; }
 body.on-barn main { max-width: none; padding: 0; }
@@ -761,17 +762,17 @@ body.barn-mode { background: #0c0c0e; }
 body.confirm-open { overflow: hidden; }
 
 .barn-page {
-  position: relative; min-height: calc(100dvh - 50px - env(safe-area-inset-bottom));
-  background: #0c0c0e; color: #fff;
+  position: relative; background: #0c0c0e; color: #fff;
 }
 .barn-stage {
-  position: relative; width: 100%; min-height: calc(100dvh - 50px - 64px - env(safe-area-inset-bottom));
+  position: relative; width: 100%; height: calc(100dvh - 108px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
   background: #111; overflow: hidden;
 }
 .barn-stage video {
-  width: 100%; height: 100%; min-height: inherit; object-fit: cover; display: block; background: #000;
+  width: 100%; height: 100%; object-fit: cover; display: block; background: #000;
 }
-.barn-boxes { position: absolute; inset: 0; pointer-events: none; }
+/* Laid over the whole picture, cropped edges included, by layoutBoxes() in barn.js. */
+.barn-boxes { position: absolute; pointer-events: none; }
 .barn-box {
   position: absolute; border: 2px solid rgba(255, 255, 255, 0.55); border-radius: 14px;
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
@@ -787,7 +788,7 @@ body.confirm-open { overflow: hidden; }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .barn-hint {
-  position: absolute; left: 50%; top: 16px; transform: translateX(-50%);
+  position: absolute; left: 50%; top: 68px; transform: translateX(-50%);
   max-width: calc(100% - 32px); padding: 8px 14px; border-radius: 999px;
   background: rgba(0, 0, 0, 0.55); color: #fff; font-size: 14px; font-weight: 500; text-align: center;
 }
@@ -796,12 +797,12 @@ body.confirm-open { overflow: hidden; }
   position: absolute; inset: 0; pointer-events: none; display: flex; flex-direction: column; justify-content: space-between;
   padding: 14px 16px calc(18px + env(safe-area-inset-bottom));
 }
-.barn-top, .barn-bottom { display: flex; align-items: center; gap: 10px; pointer-events: auto; }
-.barn-bottom { justify-content: center; }
+.barn-top { display: flex; align-items: center; gap: 10px; }
+.barn-top .barn-stop { margin-left: auto; pointer-events: auto; }
 .barn-live { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px; background: rgba(0, 0, 0, 0.45); font-size: 13px; font-weight: 600; }
 .barn-live i { width: 8px; height: 8px; border-radius: 50%; background: #ff3b30; box-shadow: 0 0 0 3px rgba(255, 59, 48, 0.25); }
 .barn-meta { font-size: 12px; color: rgba(255, 255, 255, 0.7); }
-.barn-stop { background: rgba(255, 255, 255, 0.16) !important; color: #fff !important; border-color: transparent !important; }
+.barn-stop { background: rgba(0, 0, 0, 0.55) !important; color: #fff !important; border-color: transparent !important; }
 .barn-cover {
   display: none; position: absolute; inset: 0; align-items: center; justify-content: center; padding: 28px 22px;
   background: linear-gradient(160deg, #1a2330 0%, #0c0c0e 55%, #14241c 100%);
@@ -903,9 +904,15 @@ body.confirm-open { overflow: hidden; }
 .herd-tasks:empty, .herd-learning:empty { display: none; }
 .herd-tasks, .herd-learning { margin-bottom: 20px; }
 
+@media (max-width: 640px) {
+  body.on-barn .tabs { background: #0c0c0e; border-top-color: #2c2c2e; }
+}
 @media (min-width: 641px) {
-  .barn-page { min-height: calc(100dvh - 60px); }
-  .barn-stage { min-height: calc(100dvh - 60px); max-height: calc(100dvh - 60px); }
+  /* Computer: the picture at its own size at most, as stretching a webcam over the whole screen blurs it. */
+  .barn-page { width: fit-content; max-width: min(1120px, calc(100% - 44px)); margin: 24px auto; }
+  .barn-stage { width: auto; height: auto; border-radius: 18px; }
+  .barn-stage video { width: auto; height: auto; max-width: 100%; max-height: calc(100dvh - 130px); }
+  .barn-stage.idle { width: min(760px, calc(100vw - 44px)); min-height: 420px; }
   .barn-card { left: 50%; right: auto; width: min(420px, calc(100% - 48px)); transform: translateX(-50%); bottom: 28px; }
   .barn-card.pop { animation-name: barn-pop-desk; }
   @keyframes barn-pop-desk {

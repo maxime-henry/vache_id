@@ -32,16 +32,14 @@ function vibrate(pattern = 40) {
   try { navigator.vibrate?.(pattern); } catch { /* unsupported */ }
 }
 
-function teatLabel(key) {
-  return ({ AVG: "AVG", AVD: "AVD", ARG: "ARG", ARD: "ARD" })[key] ?? key;
-}
-
 export default function barnView(root) {
   const state = {
     modelId: null, facing: "environment", running: false, generation: 0, session: null, gallery: null,
     stream: null, wakeLock: null, tracks: new Map(), visible: new Set(), rate: null, elapsed: null,
     error: null, missed: 0, kept: null, compute: preferredCompute(), local: null,
     focus: null, held: null, asking: false, closeConfirm: null,
+    // Cows the operator named in this session (track → cow id).
+    confirmed: new Map(),
   };
 
   const video = h("video", { playsInline: true, muted: true, autoplay: true });
@@ -68,13 +66,16 @@ export default function barnView(root) {
     return store.cows.find((item) => item.id === id);
   }
 
+  const cowNumber = (id, name = "?") => herdCow(id)?.number ?? name;
+  // The ear tag names another cow than the coat does: neither can vouch for the milk.
+  const contradicted = (cow) => Boolean(cow.tag_match && cow.tag_match.cow_id !== cow.matches[0]?.cow_id);
+
   function displayName(cow) {
     const result = outcome(cow);
+    const confirmed = state.confirmed.get(cow.track);
+    if (confirmed != null) return cowNumber(confirmed);
+    if (result === "known" && !contradicted(cow)) return cowNumber(cow.matches[0].cow_id, cow.matches[0].name);
     if (cow.tag_match && !cow.mixed_tags?.length) return cow.tag_match.number;
-    if (result === "known") {
-      const best = herdCow(cow.matches[0].cow_id);
-      return best?.number ?? cow.matches[0].name;
-    }
     if (result === "unsure") return cow.matches[0]?.name?.match(/^(\d+)/)?.[1] ?? cow.matches[0]?.name;
     if (cow.tag?.number) return cow.tag.number;
     return null;
@@ -87,14 +88,8 @@ export default function barnView(root) {
         state.rate != null
           ? h("span", { class: "barn-meta" }, `${state.rate.toFixed(1)} im/s`)
           : null,
-        state.kept ? h("span", { class: "barn-meta" }, "Hors ligne") : null),
-      h("div", { class: "barn-bottom" },
-        state.running
-          ? button("Arrêter", stop, "secondary barn-stop")
-          : null,
-        !state.running && state.stream == null
-          ? null
-          : null));
+        state.kept ? h("span", { class: "barn-meta" }, "Hors ligne") : null,
+        state.running ? button("Arrêter", stop, "secondary barn-stop") : null));
   }
 
   function renderCover() {
@@ -109,7 +104,7 @@ export default function barnView(root) {
         h("p", { class: "barn-start-title" }, "Identifier à l’étable"),
         h("p", { class: "barn-start-lead" },
           "Cadrez la vache. Une grande carte indique le numéro et si le lait peut aller au tank."),
-        button(state.error ? "Réessayer" : "Ouvrir la caméra", start, "primary barn-start"),
+        button(state.error ? "Réessayer" : "Ouvrir la caméra", () => (state.modelId ? start() : load()), "primary barn-start"),
         h("p", { class: "caption" },
           `Calcul : ${state.compute === "device" ? DEVICE_LABEL : "serveur"}`,
           " · ",
@@ -125,15 +120,19 @@ export default function barnView(root) {
 
   function milkCard(cowId, label) {
     const cow = herdCow(cowId);
-    const exclusions = cow ? activeMilkExclusions(cow) : [];
+    // Never "OK" by default: without her instructions, say so.
+    if (!cow?.milk_exclusions) {
+      return { kind: "warn", title: label, detail: "Consignes de traite indisponibles : vérifiez avant la traite." };
+    }
+    const exclusions = activeMilkExclusions(cow);
     if (!exclusions.length) {
       return {
         kind: "ok",
         title: `${label} · lait OK`,
-        detail: cow?.birth_date ? `Née le ${profileDate(cow.birth_date)}` : "Aucune exclusion en cours",
+        detail: store.offline || state.kept ? "Copie hors ligne : vérifiez avant la traite." : "Aucune exclusion en cours",
       };
     }
-    const lines = exclusions.map(([key, end]) => `${teatLabel(key)} à écarter jusqu’au ${profileDate(end)}`);
+    const lines = exclusions.map(([key, end]) => `${key} à écarter jusqu’au ${profileDate(end)}`);
     return {
       kind: "exclude",
       title: `${label}`,
@@ -157,7 +156,7 @@ export default function barnView(root) {
         ? button("Confirmer", () => ask(payload.cow), "secondary barn-confirm-btn")
         : null);
     if (!same) {
-      if (vibrateHard) vibrate([30, 40, 60]);
+      if (vibrateHard || payload.kind === "exclude") vibrate([30, 40, 60]);
       else vibrate(28);
     }
   }
@@ -180,18 +179,31 @@ export default function barnView(root) {
       candidates: list,
       preview: cow.preview ?? null,
       source: "barn",
-      title: cow.tag?.number ? `C'est ${cow.tag.number} ?` : undefined,
-      onDone: () => { state.asking = false; state.closeConfirm = null; clearCard(); },
+      onDone: (_result, candidate) => {
+        state.asking = false;
+        state.closeConfirm = null;
+        state.confirmed.set(cow.track, candidate.cow_id);
+        showCow(candidate.cow_id, cow, candidate.name);
+      },
       onDismiss: () => { state.asking = false; state.closeConfirm = null; },
     });
   }
 
+  // Boxes are fractions of the picture, whose edges are cropped when it fills the phone's screen.
+  function layoutBoxes() {
+    if (!video.videoWidth) return;
+    const scale = Math.max(video.clientWidth / video.videoWidth, video.clientHeight / video.videoHeight);
+    const width = video.videoWidth * scale;
+    const height = video.videoHeight * scale;
+    Object.assign(boxes.style, { width: `${width}px`, height: `${height}px`,
+      left: `${(video.clientWidth - width) / 2}px`, top: `${(video.clientHeight - height) / 2}px` });
+  }
+
   function renderBoxes(cows) {
-    const seen = new Set();
     put(boxes);
+    layoutBoxes();
     for (const cow of cows) {
       if (!cow.detected || !cow.box) continue;
-      seen.add(cow.track);
       const result = outcome(cow);
       const [x1, y1, x2, y2] = cow.box;
       const name = displayName(cow) ?? (result === "unknown" ? "?" : "…");
@@ -229,9 +241,20 @@ export default function barnView(root) {
     return "Filmez de côté, entière, avec plus de lumière.";
   }
 
+  function showCow(id, cow, name) {
+    showCard({ key: `known-${id}`, ...milkCard(id, cowNumber(id, name)), ask: false, cow });
+  }
+
   function present(focus) {
-    if (!focus || state.asking) return;
+    if (state.asking) return;
+    const expired = state.held && Date.now() - state.held.at > HOLD_MS;
+    if (!focus) {
+      if (expired) clearCard();
+      return;
+    }
     const { cow, result } = focus;
+    // The answer for one cow must not stay up in front of the next.
+    if (state.held && state.held.cow.track !== cow.track) clearCard();
     if (cow.mixed_tags?.length) {
       return showCard({
         key: `mixed-${cow.track}`,
@@ -242,24 +265,23 @@ export default function barnView(root) {
         cow,
       }, { vibrateHard: true });
     }
-    if (result === "known") {
-      const id = cow.matches[0].cow_id;
-      const label = displayName(cow) ?? cow.matches[0].name;
-      const milk = milkCard(id, label);
-      return showCard({ key: `known-${id}`, ...milk, ask: false, cow });
-    }
-    if (result === "unsure" || (result === "unknown" && (cow.tag_match || cow.matches?.[0]))) {
-      const label = displayName(cow) ?? cow.matches?.[0]?.name ?? "cette vache";
+    const confirmed = state.confirmed.get(cow.track);
+    if (confirmed != null) return showCow(confirmed, cow);
+    if (result === "known" && !contradicted(cow)) return showCow(cow.matches[0].cow_id, cow, cow.matches[0].name);
+    const [first] = candidatesFromMatches(cow);
+    if (first) {
+      const label = cowNumber(first.cow_id, first.name);
       return showCard({
         key: `ask-${cow.track}-${label}`,
         kind: "ask",
         title: `C'est ${label} ?`,
-        detail: cow.tag?.number ? `Boucle lue · ${score(cow.matches?.[0]?.score)}` : score(cow.matches?.[0]?.score),
+        detail: contradicted(cow) ? "La boucle et la robe ne concordent pas."
+          : cow.tag?.number ? `Boucle lue : ${cow.tag.number}` : `Ressemblance ${score(first.score)}`,
         ask: true,
         cow,
       });
     }
-    if (state.held && Date.now() - state.held.at > HOLD_MS) clearCard();
+    if (expired) clearCard();
   }
 
   function show(result) {
@@ -285,6 +307,8 @@ export default function barnView(root) {
   }
 
   async function openSession(generation) {
+    // A new session numbers its tracks from 1 again.
+    state.confirmed.clear();
     const form = new FormData();
     form.append("model_id", state.modelId);
     for await (const event of ndjson("/live", form)) {
@@ -301,6 +325,7 @@ export default function barnView(root) {
   }
 
   async function openDevice(generation) {
+    state.confirmed.clear();
     state.kept = null;
     const loaded = await openLocal(state.modelId, (label) => {
       if (generation === state.generation) put(cover, h("div", { role: "status" }, waiting(`${label}…`)));
@@ -470,8 +495,16 @@ export default function barnView(root) {
 
   document.addEventListener("visibilitychange", onVisibility);
   let disposed = false;
-  refresh("modelOptions", "status", "cows").then(() => { if (!disposed) render(); })
-    .catch((error) => { if (!disposed) toast(error.message, "error"); });
+  async function load() {
+    try {
+      await refresh("modelOptions", "status", "cows");
+      state.error = null;
+      if (!disposed) render();
+    } catch (error) {
+      if (!disposed) fail(error.status === 404 ? "Le serveur n’est pas à jour : redémarrez Vache ID." : error.message);
+    }
+  }
+  load();
 
   let autoStarted = false;
   const unsub = store.subscribe(() => {

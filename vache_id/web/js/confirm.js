@@ -13,7 +13,7 @@ function numberOf(candidate) {
 
 /**
  * One-tap confirmation sheet: "C'est 7960 ?" with photos of the top candidates.
- * `opts`: { candidates, preview?, capture?, track?, source?, title?, onDone?, onNew?, onDismiss? }
+ * `opts`: { candidates, preview?, capture?, track?, source?, onDone?, onNew?, onDismiss? }
  * Returns a function that closes the sheet.
  */
 export function confirmSheet(host, opts) {
@@ -23,14 +23,14 @@ export function confirmSheet(host, opts) {
     capture = null,
     track = null,
     source = "barn",
-    title = null,
     onDone = null,
     onNew = null,
     onDismiss = null,
   } = opts;
   const top = candidates[0];
   const number = top ? numberOf(top) : null;
-  const heading = title ?? (number ? `C'est ${number} ?` : "Qui est cette vache ?");
+  // Always the first candidate: "Oui" confirms her, whatever number was read on the tag.
+  const heading = number ? `C'est ${number} ?` : "Qui est cette vache ?";
 
   const sheet = h("div", { class: "confirm-sheet", role: "dialog", "aria-modal": "true", "aria-label": heading });
   const backdrop = h("div", { class: "confirm-backdrop", onClick: () => close(false) });
@@ -117,9 +117,10 @@ export function candidatesFromMatches(cow) {
   if (cow.candidates?.length) return cow.candidates;
   const matches = cow.matches ?? [];
   const tag = cow.tag_match;
-  const list = matches.slice(0, 3).map((match) => ({ ...match, tag: tag && match.cow_id === tag.cow_id }));
-  if (tag && !list.some((item) => item.cow_id === tag.cow_id)) {
-    list.unshift({ cow_id: tag.cow_id, name: tag.name, score: null, photo_id: null, tag: true });
-  }
-  return list.slice(0, 3);
+  const list = matches.map((match) => ({ ...match, tag: false }));
+  if (!tag) return list.slice(0, 3);
+  // The cow the ear tag names comes first, as in server._candidates.
+  const named = list.find((item) => item.cow_id === tag.cow_id)
+    ?? { cow_id: tag.cow_id, name: tag.name, score: null, photo_id: null };
+  return [{ ...named, tag: true }, ...list.filter((item) => item.cow_id !== tag.cow_id)].slice(0, 3);
 }

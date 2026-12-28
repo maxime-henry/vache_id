@@ -195,7 +195,6 @@ export default function photoView(root, modelParam) {
       capture: run.capture,
       track: cow.track,
       source: "recognize",
-      title: cow.tag?.number ? `C'est ${cow.tag.number} ?` : undefined,
       onNew: async (result) => {
         if (result.cow) run.saved.set(cow.track, result.cow);
         renderDecision();
@@ -666,7 +665,7 @@ export default function photoView(root, modelParam) {
     if (!cow.views) {
       return h("p", { class: "enroll hint" }, "Aucune bonne vue de cette vache (coupée par le bord, trop petite, mal détectée, sombre, floue ou mêlée à une autre vache) : rien à ajouter au troupeau depuis cette capture.");
     }
-    const label = cow.tag?.number ?? suggested?.name?.match(/^(\d+)/)?.[1] ?? suggested?.name;
+    const label = candidatesFromMatches(cow)[0]?.name ?? suggested?.name;
     return h("div", { class: "enroll" },
       h("span", { class: "field-label" }, "Confirmez l'identité",
         tip("Un tap enregistre une confirmation du jour et ajoute les meilleures vues (jusqu'à 6) à la vache choisie. Plus de création automatique : l'app demande « C'est 7960 ? ».")),
