@@ -8,7 +8,7 @@ export default function identifyView(root, modelParam, initialMode = "photo") {
   const photoButton = h("button", { type: "button", onClick: () => show("photo") }, "Photo ou vidéo");
   const liveButton = h("button", { type: "button", onClick: () => show("live") }, "En direct");
   root.append(
-    hero("Analyser", "Examen détaillé d’une photo ou d’une vidéo, ou suivi en direct. À l’étable, préférez l’onglet Étable pour une réponse en une carte.",
+    hero("Identifier", "Prenez une photo pour examiner les résultats, ou filmez le troupeau pour reconnaître les vaches en direct.",
       h("div", { class: "segmented", role: "group", "aria-label": "Mode d’identification" }, photoButton, liveButton)),
     photo, live,
   );

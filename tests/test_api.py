@@ -14,15 +14,15 @@ import numpy as np
 import onnxruntime
 import torch
 from fastapi.testclient import TestClient
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
-from vache_id import benchmark, census, evaluation, tags
+from vache_id import benchmark, census, evaluation
 from vache_id.detection import Detection, is_cut, weakness
-from vache_id.engine import Engine, Gallery
+from vache_id.engine import Engine
 from vache_id.evaluation import group_of, herd_report, retrieval_report, suggest_threshold
 from vache_id.library import SCHEMA, Library
 from vache_id.media import read_media
-from vache_id.server import _matches, create_app
+from vache_id.server import create_app
 from vache_id.tracking import Tracker
 from vache_id.training import split_photos
 
@@ -50,20 +50,6 @@ def clip(path: Path, seconds: int) -> bytes:
 
 def events(response) -> list[dict]:
     return [json.loads(line) for line in response.text.splitlines()]
-
-
-def ear_tag(number: str, tilt: float = 0) -> np.ndarray:
-    """A yellow tag with a small country line above the large work number, on a brown coat (light enough for the
-    view to pass census.view_flaw)."""
-    image = Image.new("RGB", (600, 500), (110, 95, 85))
-    plate = Image.new("RGBA", (180, 160))
-    draw = ImageDraw.Draw(plate)
-    draw.rounded_rectangle((0, 0, 179, 159), 14, fill=(240, 200, 20))
-    draw.text((90, 35), "FR 44 1234", font=ImageFont.load_default(size=24), fill=(15, 15, 15), anchor="mm")
-    draw.text((90, 105), number, font=ImageFont.load_default(size=70), fill=(15, 15, 15), anchor="mm")
-    plate = plate.rotate(tilt, expand=True, resample=Image.Resampling.BICUBIC)
-    image.paste(plate, (200, 150), plate)
-    return np.array(image)
 
 
 class TileDetector:
@@ -119,12 +105,10 @@ class ApiTests(unittest.TestCase):
             ("PATCH", path), ("DELETE", path), ("POST", f"{path}/evaluate"),
             ("GET", "/api/training"), ("POST", "/api/training"), ("POST", "/api/training/plan"),
             ("GET", "/api/training/job"), ("POST", "/api/training/job/cancel"),
-            ("GET", "/api/training/job/events"), ("POST", "/api/learning/recalibrate"),
+            ("GET", "/api/training/job/events"),
         ]:
             with self.subTest(method=method, url=url):
                 self.assertEqual(client.request(method, url).status_code, 403)
-        # Confirming who a cow is stays possible from the phone.
-        self.assertEqual(client.get("/api/learning").status_code, 200)
 
     def test_local_tools_require_a_loopback_peer_and_address(self):
         self.assertTrue(self.client.get("/api/status").json()["local_tools"])
@@ -316,7 +300,7 @@ class ApiTests(unittest.TestCase):
         with library.connect() as db:
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
-    def test_census_adds_views_to_known_cows_and_asks_about_the_others(self):
+    def test_census_saves_every_cow_seen_new_ones_unnamed_and_only_once(self):
         daisy = self.cow("Daisy", [1])
         model = self.model()
         # The untrained test network finds every image alike (0.99 and more): only near-exact views may match.
@@ -343,20 +327,10 @@ class ApiTests(unittest.TestCase):
             return [event for event in stream if event["type"] == "cow"]
 
         first = run()
+        new_id = first[1]["cow_id"]
         self.assertEqual([(cow["file"], cow["action"], cow["cow_id"], cow["added"]) for cow in first],
-                         [("pair.png", "known", daisy["id"], 1), ("pair.png", "ask", None, 0),
-                          ("alone.png", "ask", None, 0)])
-        asked = first[1]
-        self.assertEqual([item["cow_id"] for item in asked["candidates"]], [daisy["id"]])
-        self.assertEqual([item["cow_id"] for item in asked["matches"]], [daisy["id"]])
-        self.assertNotIn("row", asked["matches"][0])
-        self.assertIn("à confirmer", asked["reason"])
-        self.assertNotIn("capture", first[0])
-        # Nobody joins the herd until the operator says so.
-        self.assertEqual(len(self.client.get("/api/cows").json()), 1)
-
-        saved = self.client.post(f"/api/captures/{asked['capture']}/save", json={"track": asked["track"]}).json()
-        new_id = saved["cow"]["id"]
+                         [("pair.png", "known", daisy["id"], 1), ("pair.png", "created", new_id, 1),
+                          ("alone.png", "known", new_id, 0)])
         cows = self.client.get("/api/cows").json()
         self.assertEqual([(cow["label"], cow["unnamed"], cow["photos"]) for cow in cows],
                          [("8034 · Daisy", False, 2), (f"Sans numéro #{new_id}", True, 1)])
@@ -368,75 +342,6 @@ class ApiTests(unittest.TestCase):
         response = self.client.post("/api/census", data={"model_id": model["id"]},
                                     files=[("files", ("notes.txt", b"hi", "text/plain"))])
         self.assertEqual(response.status_code, 415)
-
-    def test_confirming_a_census_cow_adds_her_views_and_asks_for_a_new_calibration(self):
-        daisy = self.cow("Daisy", [1])
-        model = self.model()
-        self.client.patch(f"/api/models/{model['id']}", json={"threshold": 1.0})
-        # The untrained test network finds every image alike: have the census unsure of everyone.
-        self.enterContext(patch("vache_id.server.decide", return_value="unknown"))
-        stream = events(self.client.post("/api/census", data={"model_id": model["id"]},
-                                         files=[("files", ("cow.png", photo(2), "image/png"))]))
-        [asked] = [event for event in stream if event["type"] == "cow"]
-        self.assertEqual((asked["action"], asked["mixed_tags"], asked["tag_match"]), ("ask", [], None))
-        self.assertFalse(self.client.get("/api/learning").json()["pending_recalibrate"])
-
-        body = {"cow_id": daisy["id"], "day": "2026-12-28", "score": 0.7, "source": "census",
-                "capture_id": asked["capture"], "enroll_track": asked["track"]}
-        confirmed = self.client.post("/api/confirm", json=body).json()
-        self.assertEqual((confirmed["added"], confirmed["cow"]["photos"], confirmed["capture_expired"]), (1, 2, False))
-        self.assertEqual(confirmed["confirmation"]["day"], "2026-12-28")
-        # Confirmed twice the same day: one confirmation.
-        again = self.client.post("/api/confirm", json={**body, "capture_id": "gone", "score": None}).json()
-        self.assertEqual((again["added"], again["capture_expired"], again["confirmation"]["score"]), (0, True, 0.7))
-        self.assertEqual(self.client.post("/api/confirm", json={"cow_id": 999}).status_code, 404)
-
-        status = self.client.get("/api/learning").json()
-        self.assertEqual((status["pending_recalibrate"], status["confirmations_since"], status["auto_retrain_at"],
-                          status["retrain_ready"]), (True, 1, 30, False))
-        self.assertEqual((status["coverage"]["cows"], status["coverage"]["photos"]), (1, 2))
-        with Library(self.root / "library").connect() as db:
-            visits = [tuple(row) for row in db.execute("SELECT cow_id, outcome, source FROM visits ORDER BY id")]
-        self.assertEqual(visits, [(None, "unknown", "census"), (1, "confirmed", "census"), (1, "confirmed", "census")])
-
-        # One cow alone cannot calibrate anything: the threshold and the request stay.
-        [*_, failed] = events(self.client.post("/api/learning/recalibrate"))
-        self.assertEqual(failed["type"], "error")
-        self.assertTrue(self.client.get("/api/learning").json()["pending_recalibrate"])
-
-        self.cow("Bella", [3, 4])
-        Library(self.root / "library").set_preference("auto_retrain_threshold", "1")
-        [*_, done] = events(self.client.post("/api/learning/recalibrate"))
-        self.assertEqual((done["type"], done["model_id"], done["previous_threshold"]),
-                         ("recalibrated", model["id"], 1.0))
-        self.assertEqual((done["pending_recalibrate"], done["retrain_ready"]), (False, True))
-        [updated] = self.client.get("/api/models").json()
-        self.assertEqual((updated["threshold"], updated["metrics"]["evaluation"]["queries"]), (done["threshold"], 4))
-
-    def test_tracking_similarity_does_not_follow_the_decision_threshold(self):
-        self.cow("Daisy", [1])
-        model = self.model()
-        self.client.patch(f"/api/models/{model['id']}", json={"threshold": 0.999})
-        gallery = events(self.client.post("/api/live/gallery", data={"model_id": model["id"]}))[-1]
-        self.assertEqual((gallery["tracking"]["similarity"], gallery["match_photos"]), (0.8, 3))
-
-    def test_a_read_ear_tag_points_to_its_cow_without_changing_the_decision(self):
-        self.cow("Daisy", [1])
-        tagged = self.client.post("/api/cows", json={"number": "7975"}).json()
-        model = self.model()
-        self.enterContext(patch("vache_id.server.decide", return_value="unknown"))
-        stream = events(self.client.post("/api/census", data={"model_id": model["id"]},
-                                         files=[("files", ("tag.png", png(ear_tag("7975")), "image/png"))]))
-        [asked] = [event for event in stream if event["type"] == "cow"]
-        self.assertEqual((asked["action"], asked["cow_id"], asked["tag"]["number"]), ("ask", None, "7975"))
-        self.assertEqual(asked["tag_match"]["cow_id"], tagged["id"])
-        self.assertEqual([(item["cow_id"], item["tag"]) for item in asked["candidates"]][0], (tagged["id"], True))
-        self.assertNotIn(tagged["id"], [item["cow_id"] for item in asked["matches"]])
-
-        stream = events(self.client.post("/api/recognize", data={"model_id": model["id"]},
-                                         files={"file": ("tag.png", png(ear_tag("7975")), "image/png")}))
-        [cow] = next(event for event in stream if event["type"] == "frame")["cows"]
-        self.assertEqual((cow["tag_match"]["name"], cow["mixed_tags"]), ("7975", []))
 
     def test_census_cuts_cows_from_the_full_resolution_frame(self):
         class LeftHalfDetector:
@@ -777,102 +682,6 @@ class EvaluationTests(unittest.TestCase):
         self.assertGreater(suggest_threshold(np.linspace(0, 0.8, 40)), 0.8)
         many = np.linspace(0, 0.99, 100)
         self.assertAlmostEqual(suggest_threshold(many), many[-2] + 1e-4)
-
-
-class TagTests(unittest.TestCase):
-    def test_the_work_number_is_read_from_upright_and_tilted_tags(self):
-        for number, tilt in (("7975", 0), ("0489", 9), ("8034", -12), ("6913", 0)):
-            with self.subTest(number=number, tilt=tilt):
-                tag = tags.best_tag(Image.fromarray(ear_tag(number, tilt)))
-                self.assertEqual(tag["number"], number)
-                self.assertTrue(tags.TRUSTED_SCORE <= tag["score"] <= tags.TEMPLATE_CAP)
-                x1, y1, x2, y2 = tag["box"]
-                self.assertTrue(190 <= x1 < x2 <= 420 and 130 <= y1 < y2 <= 350, tag["box"])
-
-    def test_nothing_is_read_where_there_is_no_tag(self):
-        noise = np.random.default_rng(0).integers(0, 255, (300, 300, 3), dtype=np.uint8)
-        plain = np.full((300, 300, 3), (70, 55, 45), dtype=np.uint8)
-        yellow = plain.copy()
-        yellow[100:180, 100:200] = (240, 200, 20)
-        for pixels in (noise, plain, yellow):
-            self.assertEqual(tags.read_tags(Image.fromarray(pixels)), [])
-            self.assertIsNone(tags.best_tag(Image.fromarray(pixels)))
-
-    def test_a_partial_tesseract_reading_is_not_trusted_over_the_blobs(self):
-        class Tesseract:
-            Output = type("Output", (), {"DICT": "dict"})
-            TesseractError = type("TesseractError", (RuntimeError,), {})
-            words = {"text": ["", "797"], "conf": [-1, 96]}
-
-            @classmethod
-            def image_to_data(cls, image, **options):
-                return cls.words
-
-        with patch.object(tags, "pytesseract", Tesseract):
-            self.assertEqual(tags.best_tag(Image.fromarray(ear_tag("7975")))["number"], "7975")
-            Tesseract.words = {"text": ["7975"], "conf": [93]}
-            self.assertEqual(tags.best_tag(Image.fromarray(ear_tag("7975")))["score"], 0.93)
-
-    def test_a_cow_wider_than_tall_is_seen_from_the_side(self):
-        self.assertEqual(tags.infer_view([0, 0, 400, 200], (640, 480)), "flank")
-        self.assertEqual(tags.infer_view([0, 0, 200, 300], (640, 480)), "face")
-        self.assertEqual(tags.infer_view([], (640, 480)), "unknown")
-        self.assertEqual(tags.infer_view([0, 0, 20, 20], (640, 480)), "unknown")
-
-    def test_different_numbers_on_one_track_are_flagged_but_not_half_hidden_ones(self):
-        track = Tracker(0.8).update([(0, 0, 10, 10)], np.array([[1.0, 0.0]]))[0]
-        for number, score in (("797", 0.7), ("7975", 0.6), ("8034", 0.3), (None, 0.2)):
-            track.read_tag({"number": number, "score": score})
-        self.assertEqual((track.tag["number"], track.mixed_tags), ("7975", []))
-        track.read_tag({"number": "8034", "score": 0.6})
-        self.assertEqual(track.mixed_tags, ["797", "7975", "8034"][1:])
-
-
-class LearningTests(unittest.TestCase):
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
-        self.library = Library(self.root)
-
-    def test_a_cow_scores_the_mean_of_her_best_photos(self):
-        # One lucky photo of cow 1 (0.9) does not beat cow 2, alike on all three.
-        similarities = [0.9, 0.5, 0.4, 0.1, 0.7, 0.7, 0.7]
-        gallery = Gallery(photo_ids=np.arange(10, 17), cow_ids=np.array([1, 1, 1, 1, 2, 2, 2]),
-                          fingerprints=np.array([""] * 7),
-                          vectors=np.array([[value, 0] for value in similarities], dtype=np.float32))
-        matches = _matches(np.array([1, 0], dtype=np.float32), gallery, np.zeros(7, dtype=bool), {})
-        self.assertEqual([(match["cow_id"], match["score"]) for match in matches], [(2, 0.7), (1, 0.6)])
-        self.assertEqual(matches[1]["photo_id"], 10)
-        # Calibration scores cows the same way.
-        _, scores = evaluation.best_per_cow(np.array([similarities], dtype=np.float32), gallery.cow_ids, 3)
-        np.testing.assert_allclose(scores, [[0.6, 0.7]], rtol=1e-6)
-
-    def test_confirmations_count_once_a_day_and_follow_merged_cows(self):
-        first, second = self.library.create_cow("7975")["id"], self.library.create_cow(None)["id"]
-        for cow_id, day in ((first, "2026-12-27"), (second, "2026-12-27"), (second, "2020-01-01")):
-            self.library.confirm_match(cow_id, day)
-        self.assertEqual(self.library.confirm_match(first, "2026-12-27", 0.8)["score"], 0.8)
-        self.assertEqual((self.library.confirmation_count(), self.library.learning()["confirmations_since"]), (3, 3))
-        self.library.merge_cows(second, first)
-        self.assertEqual(self.library.confirmation_count(), 2)
-        self.library.trained(2)
-        self.assertEqual(self.library.learning()["confirmations_since"], 1)
-
-    def test_older_herds_gain_views_and_film_tasks_say_what_is_missing(self):
-        with closing(sqlite3.connect(self.root / "library.sqlite3")) as db, db:
-            db.execute("ALTER TABLE photos DROP COLUMN view")
-            db.execute("INSERT INTO cows (number, created_at) VALUES ('7975', '2026-12-01T10:00:00+00:00')")
-            db.execute("INSERT INTO photos (cow_id, fingerprint, width, height, source, created_at, box)"
-                       " VALUES (1, 'f', 400, 200, 'a.jpg', '2026-12-01T10:00:00+00:00', '[0, 0, 400, 200]')")
-        library = Library(self.root)
-        self.assertEqual(library.photos()[0]["view"], "flank")
-        self.assertEqual(library.film_tasks()[0]["text"], "7975 : une seule photo, filmez la tête de face")
-        [cow] = library.coverage()
-        self.assertEqual((cow["photos"], cow["days"], cow["face"], cow["flank"], cow["last_seen"]),
-                         (1, 1, 0, 1, "2026-12-01T10:00:00+00:00"))
-        library.set_photo_view(1, "face")
-        self.assertEqual(library.film_tasks()[0]["text"], "7975 : une seule photo, filmez le flanc gauche")
 
 
 class MediaTests(unittest.TestCase):

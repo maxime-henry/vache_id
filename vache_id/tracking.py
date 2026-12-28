@@ -3,7 +3,6 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from vache_id.detection import iou
-from vache_id.tags import TRUSTED_SCORE
 
 TRACK_IOU = 0.3
 MAX_GAP = 2
@@ -26,33 +25,10 @@ class Track:
     good: list[bool] = field(default_factory=list)
     # Similarity of each view to the one just before it, when seen in consecutive frames.
     steps: list[float] = field(default_factory=list)
-    # The best trusted reading of each ear-tag number seen on this cow (tags.best_tag).
-    tags: dict[str, dict] = field(default_factory=dict)
 
     @property
     def good_frames(self) -> int:
         return sum(self.good)
-
-    def read_tag(self, tag: dict | None) -> None:
-        if tag and tag["number"] and tag["score"] >= TRUSTED_SCORE:
-            if tag["number"] not in self.tags or tag["score"] > self.tags[tag["number"]]["score"]:
-                self.tags[tag["number"]] = tag
-
-    def _numbers(self) -> list[str]:
-        """Tag numbers read, without those that are only part of a longer one (a half-hidden tag)."""
-        return [number for number in self.tags
-                if not any(number != other and number in other for other in self.tags)]
-
-    @property
-    def tag(self) -> dict | None:
-        """The most confident of the trusted tag readings."""
-        return max((self.tags[number] for number in self._numbers()), key=lambda tag: tag["score"], default=None)
-
-    @property
-    def mixed_tags(self) -> list[str]:
-        """The distinct tag numbers when there are several: the track may have merged two cows."""
-        numbers = self._numbers()
-        return sorted(numbers) if len(numbers) > 1 else []
 
     def jumps(self, vector: np.ndarray, frame: int) -> bool:
         """Whether `vector`, seen at `frame`, breaks with this track's usual frame-to-frame similarity."""

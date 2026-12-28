@@ -3,8 +3,6 @@ import math
 import numpy as np
 
 TARGET_FALSE_ACCEPTS = 0.05
-# Recognition scores a cow by the mean of her this many most similar photos; calibration must score her the same.
-MATCH_PHOTOS = 3
 # How sure the suggested threshold must be to name at most TARGET_FALSE_ACCEPTS of unknown cows.
 CONFIDENCE = 0.9
 # A photo whose mean similarity to the other photos of her cow falls this far below the cow's usual is shown for
@@ -41,17 +39,12 @@ def _at_most(k: int, n: int, p: float) -> float:
     return min(1.0, math.exp(top) * sum(math.exp(value - top) for value in logs))
 
 
-def best_per_cow(similarities: np.ndarray, gallery_cows: np.ndarray, top: int = 1) -> tuple[np.ndarray, np.ndarray]:
-    """Collapse photo similarities (queries x photos) to each cow's score (queries x cows): the mean of her `top`
-    best photos (of those she has: -inf similarities are left out), by default her best one."""
+def best_per_cow(similarities: np.ndarray, gallery_cows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Collapse photo similarities (queries x photos) to each cow's best photo (queries x cows)."""
     cows = np.unique(gallery_cows)
     scores = np.full((similarities.shape[0], len(cows)), -np.inf, dtype=np.float32)
     for column, cow in enumerate(cows):
-        best = -np.sort(-similarities[:, gallery_cows == cow], axis=1)[:, :top]
-        kept = np.isfinite(best)
-        count = kept.sum(axis=1)
-        mean = np.where(kept, best, 0).sum(axis=1) / np.maximum(count, 1)
-        scores[:, column] = np.where(count > 0, mean, -np.inf)
+        scores[:, column] = similarities[:, gallery_cows == cow].max(axis=1)
     return cows, scores
 
 
@@ -74,12 +67,11 @@ def suggest_threshold(impostor: np.ndarray, target: float = TARGET_FALSE_ACCEPTS
 
 def retrieval_report(queries: np.ndarray, query_cows: np.ndarray, gallery: np.ndarray,
                      gallery_cows: np.ndarray, *, leave_one_out: bool = False,
-                     query_groups: np.ndarray | None = None, gallery_groups: np.ndarray | None = None,
-                     top: int = 1) -> dict:
-    """Score each query against the gallery the same way recognition does (with `top` = MATCH_PHOTOS).
+                     query_groups: np.ndarray | None = None, gallery_groups: np.ndarray | None = None) -> dict:
+    """Score each query against the gallery the same way recognition does.
 
-    `genuine` is the score of the query's own cow. `impostor` is the best score
-    of any other cow, which is what an unknown cow would score. With groups (see group_of), a query
+    `genuine` is the best similarity to the query's own cow. `impostor` is the best similarity
+    to any other cow, which is what an unknown cow would score. With groups (see group_of), a query
     is never compared with photos of its own group, so the frames of a clip cannot vouch for each other.
     """
     similarities = queries @ gallery.T
@@ -87,7 +79,7 @@ def retrieval_report(queries: np.ndarray, query_cows: np.ndarray, gallery: np.nd
         np.fill_diagonal(similarities, -np.inf)
     if query_groups is not None and gallery_groups is not None:
         similarities[np.asarray(query_groups)[:, None] == np.asarray(gallery_groups)[None, :]] = -np.inf
-    cows, per_cow = best_per_cow(similarities, gallery_cows, top)
+    cows, per_cow = best_per_cow(similarities, gallery_cows)
     genuine, impostor, correct, ranks, precisions = [], [], [], [], []
     for row, cow in enumerate(query_cows):
         column = int(np.searchsorted(cows, cow))
@@ -147,7 +139,7 @@ def with_unknown_cows(report: dict, unknown_scores: np.ndarray) -> dict:
 
 
 def herd_report(cow_ids: np.ndarray, vectors: np.ndarray, groups: np.ndarray,
-                queries: np.ndarray | None = None, top: int = 1) -> dict:
+                queries: np.ndarray | None = None) -> dict:
     """The herd evaluated on itself: each photo (those flagged in `queries`, by default all) against every photo
     outside its group. A tuned model's training photos should not be queries: it has learned them by heart."""
     queries = np.ones(len(cow_ids), dtype=bool) if queries is None else np.asarray(queries, dtype=bool)
@@ -156,7 +148,7 @@ def herd_report(cow_ids: np.ndarray, vectors: np.ndarray, groups: np.ndarray,
                          "pour l'évaluer.")
     groups = np.asarray(groups)
     report = retrieval_report(vectors[queries], cow_ids[queries], vectors, cow_ids,
-                              query_groups=groups[queries], gallery_groups=groups, top=top)
+                              query_groups=groups[queries], gallery_groups=groups)
     sizes = dict(zip(*np.unique(groups, return_counts=True)))
     return {**report, "clip_photos": int(sum(sizes[group] > 1 for group in groups[queries])),
             "training_photos": int((~queries).sum())}

@@ -34,7 +34,7 @@ export default function trainView(root) {
   const summary = h("p", { class: "summary" });
   const startButton = button("Lancer l'entraînement", start);
   root.append(
-    hero("Entraînement", "Vue expert (PC). Fine-tuning sur votre troupeau ; une partie des photos est mise de côté (held-out). Après assez de confirmations à l’étable, relancez depuis Troupeau → Apprentissage."),
+    hero("Entraînement", "Faites le fine-tuning d'un modèle sur votre troupeau et regardez-le apprendre. Une partie des photos de chaque vache est mise de côté (held-out) pour mesurer le vrai progrès."),
     h("div", { class: "grid train" }, form, live),
   );
 

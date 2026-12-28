@@ -1,13 +1,11 @@
 import { ACTIVE, TOUCH, h, localTools, refresh, store, watchJob, put } from "./core.js";
-import barnView from "./barn.js";
 import herdView from "./herd.js";
 import identifyView from "./identify.js";
 import modelsView from "./models.js";
 import trainView from "./train.js";
 
-const VIEWS = { barn: barnView, identify: identifyView, herd: herdView, models: modelsView, train: trainView };
+const VIEWS = { identify: identifyView, herd: herdView, models: modelsView, train: trainView };
 const LOCAL_VIEWS = new Set(["models", "train"]);
-const DEFAULT_VIEW = TOUCH ? "barn" : "identify";
 const localTabs = document.querySelectorAll('[data-tab="models"], [data-tab="train"]');
 const view = document.getElementById("view");
 const navStatus = document.getElementById("nav-status");
@@ -19,9 +17,9 @@ const routeParts = () => location.hash.replace(/^#\/?/, "").split("/");
 
 function route() {
   const [name, param] = routeParts();
-  const key = Object.hasOwn(VIEWS, name) && (!LOCAL_VIEWS.has(name) || showLocalTools) ? name : DEFAULT_VIEW;
+  const key = Object.hasOwn(VIEWS, name) && (!LOCAL_VIEWS.has(name) || showLocalTools) ? name : "identify";
   cleanup?.();
-  const page = h("div", { class: key === "barn" ? "page barn-root" : "page" });
+  const page = h("div", { class: "page" });
   put(view, page);
   cleanup = VIEWS[key](page, param && (key === name || name === "live") ? decodeURIComponent(param) : undefined,
     name === "live" ? "live" : undefined);
@@ -31,7 +29,6 @@ function route() {
     if (current) tab.setAttribute("aria-current", "page");
     else tab.removeAttribute("aria-current");
   }
-  document.body.classList.toggle("on-barn", key === "barn");
   window.scrollTo({ top: 0 });
 }
 
@@ -46,7 +43,7 @@ function renderStatus() {
 function renderOffline() {
   banner.hidden = !store.offline;
   if (store.offline) {
-    put(banner, h("span", {}, `Serveur éteint ou hors de portée. L’Étable et l’analyse photo peuvent toujours reconnaître les vaches sur ${TOUCH ? "ce téléphone" : "cet appareil"} avec le troupeau enregistré. `),
+    put(banner, h("span", {}, `Serveur éteint ou hors de portée. Dans Identifier, les photos et le mode En direct peuvent toujours reconnaître les vaches sur ${TOUCH ? "ce téléphone" : "cet appareil"} avec le troupeau enregistré. `),
       h("a", { href: "/offline" }, "Démarrer le serveur"));
   }
 }
