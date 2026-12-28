@@ -377,6 +377,16 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.delete(f"/api/pending/{second['id']}").status_code, 204)
         self.assertEqual((self.client.get("/api/pending").json(), list(library.pending_dir.iterdir())), ([], []))
 
+    def test_dismissing_all_drops_only_the_queued_cows_listed(self):
+        library = Library(self.root / "library")
+        view = [(Image.open(BytesIO(photo(31))).convert("RGB"), "barn.mov · 1s")]
+        seen = [library.add_pending("barn.mov", view, reason="inconnue du troupeau", reads=[], model_id=None,
+                                    vector=None)["id"] for _ in range(2)]
+        later = library.add_pending("barn.mov", view, reason="inconnue du troupeau", reads=[], model_id=None, vector=None)
+        dismissed = self.client.post("/api/pending/dismiss", json={"ids": [*seen, seen[0], 999]}).json()
+        self.assertEqual(dismissed, {"dismissed": 2})
+        self.assertEqual([item["id"] for item in self.client.get("/api/pending").json()], [later["id"]])
+
     def test_census_names_a_cow_from_her_ear_tag_read_twice_and_asks_when_two_tags_disagree(self):
         self.cow("Daisy", [1])
         bella = self.cow("Bella", [3])
@@ -502,7 +512,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual((refused.status_code, "trop peu de pixels" in refused.json()["detail"]), (400, True))
         self.assertIsNone(Library(self.root / "library").cow_by_number("8061"))
 
-    def test_the_herd_is_recalibrated_odd_photos_set_aside_and_retraining_suggested(self):
+    def test_the_herd_is_recalibrated_odd_photos_set_aside_repeated_frames_left_out_and_retraining_suggested(self):
         model = self.model()
         library = Library(self.root / "library")
         rng = np.random.default_rng(0)
@@ -516,26 +526,33 @@ class ApiTests(unittest.TestCase):
                 # Four frames of a census clip, and two photos taken another time.
                 source = f"barn{index}.mov · {shot}s" if shot < 4 else f"{index}-{shot}.jpg"
                 photo_id = library.add_photo(cow["id"], image, source, [0, 0, 96, 96])["id"]
-                vector = directions[index] + 0.05 * rng.normal(size=32)
+                vector = directions[index] + 0.1 * rng.normal(size=32)
                 vectors[photo_id] = vector / np.linalg.norm(vector)
                 photos.append(photo_id)
         # The census track of the first cow took the fourth one in one frame: it fits her other frames far worse.
         odd = photos[0]
         vectors[odd] = directions[3]
+        # Two frames of her clip show the same view, and so do her two photos of another time (not of one clip).
+        repeat = photos[2]
+        vectors[repeat], vectors[photos[5]] = vectors[photos[1]], vectors[photos[4]]
         library.store_embeddings(model["id"], vectors.items())
         recalibrate = self.client.app.state.recalibrate
 
         calibration = recalibrate()
-        self.assertEqual((calibration["source"], calibration["queries"], calibration["cows"], calibration["set_aside"]),
-                         ("auto", 23, 4, 1))
+        self.assertEqual((calibration["source"], calibration["queries"], calibration["cows"], calibration["set_aside"],
+                          calibration["redundant"]), ("auto", 22, 4, 1, 1))
         self.assertEqual(library.model(model["id"])["threshold"], calibration["suggested"])
         first = self.client.get("/api/cows").json()[0]
-        self.assertEqual((first["set_aside"], first["days"], first["views"]), (1, 1, {"head": 5, "flank": 0}))
+        self.assertEqual((first["set_aside"], first["days"], first["views"]), (1, 1, {"head": 4, "flank": 0}))
         self.assertEqual(first["missions"], ["one_day", "no_flank", "low_res", "set_aside"])
+        self.assertEqual([photo["id"] for photo in library.photos(first["id"]) if photo["redundant"]], [repeat])
 
-        self.assertEqual(self.client.post(f"/api/photos/{odd}/keep").status_code, 204)
+        for kept in (odd, repeat):
+            self.assertEqual(self.client.post(f"/api/photos/{kept}/keep").status_code, 204)
         recalibrate()
-        self.assertFalse(library.photos(first["id"])[0]["set_aside"])
+        # The kept frame is now the one used, and its twin the one left out.
+        self.assertEqual([(photo["id"], photo["set_aside"]) for photo in library.photos(first["id"])
+                          if photo["set_aside"] or photo["redundant"]], [(photos[1], False)])
         self.client.patch(f"/api/models/{model['id']}", json={"threshold": 0.5})
         self.assertEqual((recalibrate()["source"], library.model(model["id"])["threshold"]), ("manual", 0.5))
         self.client.patch(f"/api/models/{model['id']}", json={"auto_threshold": True})

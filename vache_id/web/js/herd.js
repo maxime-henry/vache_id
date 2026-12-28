@@ -360,8 +360,22 @@ function listView(root) {
       h("div", { class: "card-head" },
         h("h2", {}, "À identifier ", h("span", { class: "count" }, pending.length),
           tip("Les vaches qu'un recensement n'a pas pu nommer avec certitude : inconnues du troupeau, trop proches de deux vaches, jamais vues sous cet angle, ou dont deux boucles différentes ont été lues. Leurs meilleures vues attendent ici.",
-            h("br"), h("br"), "Touchez une vue pour l'écarter (une autre vache prise par erreur), puis dites qui c'est : les vues gardées rejoignent sa fiche et la rendent plus facile à reconnaître."))),
+            h("br"), h("br"), "Touchez une vue pour l'écarter (une autre vache prise par erreur), puis dites qui c'est : les vues gardées rejoignent sa fiche et la rendent plus facile à reconnaître.")),
+        pending.length > 1 ? h("button", { type: "button", class: "button secondary small danger", onClick: dismissAll }, "Tout ignorer") : null),
       h("div", { class: "queue-items" }, pending.map(queueItem)));
+  }
+
+  async function dismissAll() {
+    const ids = pending.map((item) => item.id);
+    if (!confirm(`Ignorer les ${ids.length} vaches à identifier ? Leurs vues seront effacées.`)) return;
+    try {
+      await api("/pending/dismiss", { method: "POST", body: { ids } });
+    } catch (error) {
+      return toast(error.message, "error");
+    }
+    pending = pending.filter((entry) => !ids.includes(entry.id));
+    renderQueue();
+    refresh("status").catch(() => {});
   }
 
   function queueItem(item) {
@@ -885,6 +899,7 @@ function cowView(root, cowId) {
     await busy(control, async () => {
       await api(`/photos/${photo.id}/keep`, { method: "POST" });
       photo.set_aside = false;
+      photo.redundant = false;
       cow = await api(`/cows/${cowId}`);
       render();
       toast("Photo gardée : elle compte de nouveau pour sa reconnaissance.");
@@ -903,8 +918,9 @@ function cowView(root, cowId) {
       const suspect = suspicious.get(photo.id);
       const near = suspect && store.cows.find((item) => item.id === suspect.closest);
       const aside = photo.set_aside;
-      const keep = aside ? button("Garder", () => keepPhoto(photo, keep), "secondary small") : null;
-      const tile = h("figure", { class: aside ? "photo set-aside" : suspect ? "photo suspect" : "photo" },
+      const repeat = !aside && photo.redundant;
+      const keep = aside || repeat ? button("Garder", () => keepPhoto(photo, keep), "secondary small") : null;
+      const tile = h("figure", { class: aside ? "photo set-aside" : repeat ? "photo redundant" : suspect ? "photo suspect" : "photo" },
         h("a", { href: photoUrl(photo.id, false), title: photo.source, onClick: (event) => {
           if (event.ctrlKey || event.metaKey || event.shiftKey || event.button !== 0) return;
           event.preventDefault();
@@ -915,6 +931,7 @@ function cowView(root, cowId) {
           title: `Détonne parmi ses photos : ${score(suspect.fit)} de similarité moyenne, contre ${score(suspect.usual)} d'habitude · ${photo.source}`,
         } : { title: photo.source },
         aside ? "Mise de côté : ne lui ressemble pas"
+          : repeat ? "Doublon : une vue presque identique de la même vidéo est gardée"
           : suspect ? `À vérifier${near ? ` · proche de ${cowLabel(near)}` : ""}` : photoCaption(photo)),
         keep);
       if (TOUCH && !managing && !suspect && !aside) return tile;

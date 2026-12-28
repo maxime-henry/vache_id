@@ -14,6 +14,10 @@ TOP_PHOTOS = 2
 SUSPECT_DROP = 0.1
 # Below this many photos, "usual" means little.
 SUSPECT_PHOTOS = 4
+# Two frames of one clip this similar show the same view: only the larger is used. A census keeps up to a dozen
+# frames of a cow walking by; near-identical ones add nothing but vouch for each other in her top photos, and
+# outweigh her views from other days in training.
+REDUNDANT_SIMILARITY = 0.92
 
 
 def group_of(photo: dict) -> str:
@@ -194,6 +198,28 @@ def mixed_views(cow_ids: np.ndarray, vectors: np.ndarray, photo_ids: np.ndarray,
             usual = float(np.median(fit))
             odd += [int(photo_ids[row]) for row, score in zip(rows, fit) if usual - score >= SUSPECT_DROP]
     return odd
+
+
+def redundant_views(cow_ids: np.ndarray, vectors: np.ndarray, photo_ids: np.ndarray, groups: np.ndarray,
+                    priority: np.ndarray, skip=()) -> list[int]:
+    """Frames of one clip that repeat a better view of the same cow (see REDUNDANT_SIMILARITY): views of highest
+    `priority` (such as their size) are kept first, then each next one only if it differs from all those kept.
+    Views of other clips or days are never compared: they bring the variety the herd needs. Photos in `skip`
+    (mixed views) are neither kept nor pruned here."""
+    groups, skip = np.asarray(groups), {int(photo) for photo in skip}
+    priority = np.asarray(priority)
+    redundant = []
+    for cow in np.unique(cow_ids):
+        for group in np.unique(groups[cow_ids == cow]):
+            rows = [row for row in np.flatnonzero((cow_ids == cow) & (groups == group))
+                    if int(photo_ids[row]) not in skip]
+            kept = []
+            for row in sorted(rows, key=lambda row: (-priority[row], int(photo_ids[row]))):
+                if kept and float(np.max(vectors[kept] @ vectors[row])) >= REDUNDANT_SIMILARITY:
+                    redundant.append(int(photo_ids[row]))
+                else:
+                    kept.append(row)
+    return redundant
 
 
 def suspects(cow_ids: np.ndarray, vectors: np.ndarray, photo_ids: np.ndarray, cow) -> list[dict]:

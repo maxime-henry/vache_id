@@ -578,6 +578,7 @@ button.udder-quarter { cursor: pointer; }
 .mission-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; color: var(--muted); font-size: 15px; }
 .photo.set-aside img { opacity: 0.6; outline: 3px dashed var(--orange); outline-offset: -3px; }
 .photo.set-aside figcaption { color: #8a4b00; }
+.photo.redundant img { opacity: 0.45; }
 .photo > .button { margin-top: 6px; }
 
 /* Retraining, suggested on the PC once enough cows were confirmed. */

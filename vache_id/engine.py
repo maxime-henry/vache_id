@@ -145,7 +145,7 @@ class Engine:
 
     def index(self, model_id: str, everything: bool = False) -> Generator[tuple[str, int, int], None, Gallery]:
         """Locate cows and embed herd photos that are not cached yet, yielding (phase, done, total) along the way.
-        The gallery leaves out set-aside photos (see Library.set_aside), unless `everything`."""
+        The gallery leaves out set-aside and redundant photos (see Library.set_aside), unless `everything`."""
         for done, total in self.locate():
             yield "locating", done, total
         photos = self.library.photos()
@@ -164,7 +164,7 @@ class Engine:
                 self.library.store_embeddings(model_id, items)
                 cached.update(items)
             yield "indexing", min(start + BATCH_SIZE, len(missing)), len(missing)
-        photos = [photo for photo in photos if photo["id"] in cached and (everything or not photo["set_aside"])]
+        photos = [photo for photo in photos if photo["id"] in cached and (everything or not (photo["set_aside"] or photo["redundant"]))]
         dim = next(iter(cached.values())).shape[0] if cached else 0
         return Gallery(
             photo_ids=np.array([photo["id"] for photo in photos], dtype=np.int64),

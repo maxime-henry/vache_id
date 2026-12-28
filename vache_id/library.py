@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS photos (
     box TEXT,
     origin TEXT,
     verified INTEGER NOT NULL DEFAULT 0,
-    set_aside INTEGER NOT NULL DEFAULT 0
+    set_aside INTEGER NOT NULL DEFAULT 0,
+    redundant INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS models (
     id TEXT PRIMARY KEY,
@@ -130,7 +131,8 @@ class Library:
             db.executescript(SCHEMA)
             columns = {row["name"] for row in db.execute("PRAGMA table_info(photos)")}
             for column, kind in (("box", "TEXT"), ("origin", "TEXT"), ("verified", "INTEGER NOT NULL DEFAULT 0"),
-                                 ("set_aside", "INTEGER NOT NULL DEFAULT 0")):
+                                 ("set_aside", "INTEGER NOT NULL DEFAULT 0"),
+                                 ("redundant", "INTEGER NOT NULL DEFAULT 0")):
                 if column not in columns:
                     db.execute(f"ALTER TABLE photos ADD COLUMN {column} {kind}")
         self._migrate_cows()
@@ -194,8 +196,8 @@ class Library:
 
     @staticmethod
     def _coverage(db: sqlite3.Connection, cow_id: int | None = None) -> dict[int, dict]:
-        rows = db.execute("SELECT cow_id, width, height, box, created_at, set_aside FROM photos"
-                          + (" WHERE cow_id = ?" if cow_id is not None else ""), () if cow_id is None else (cow_id,))
+        rows = db.execute("SELECT cow_id, width, height, box, created_at, set_aside FROM photos WHERE redundant = 0"
+                          + (" AND cow_id = ?" if cow_id is not None else ""), () if cow_id is None else (cow_id,))
         stats: dict[int, dict] = {}
         for row in rows:
             item = stats.setdefault(row["cow_id"], {"days": set(), "views": dict.fromkeys(VIEWS, 0), "low_res": 0,
@@ -324,13 +326,14 @@ class Library:
             self._remove_photo_files(photo_id)
 
     def photos(self, cow_id: int | None = None, *, active: bool = False) -> list[dict]:
-        """Herd photos, oldest first. `active` leaves out photos the herd check set aside (see set_aside)."""
+        """Herd photos, oldest first. `active` leaves out photos the herd check set aside or found redundant (see
+        set_aside, set_redundant)."""
         query = f"""
             SELECT p.id, p.cow_id, {COW_LABEL} AS cow, p.fingerprint, p.width, p.height, p.source, p.created_at, p.box,
-                   p.origin, p.verified, p.set_aside
+                   p.origin, p.verified, p.set_aside, p.redundant
             FROM photos p JOIN cows c ON c.id = p.cow_id
         """
-        where = ["p.set_aside = 0"] if active else []
+        where = ["p.set_aside = 0 AND p.redundant = 0"] if active else []
         with self.connect() as db:
             if cow_id is not None:
                 self.cow(cow_id)
@@ -338,29 +341,40 @@ class Library:
             rows = db.execute(query + (f" WHERE {' AND '.join(where)}" if where else "") + " ORDER BY p.id",
                               () if cow_id is None else (cow_id,))
             return [{**dict(row), "box": None if row["box"] is None else json.loads(row["box"]),
-                     "verified": bool(row["verified"]), "set_aside": bool(row["set_aside"])} for row in rows]
+                     "verified": bool(row["verified"]), "set_aside": bool(row["set_aside"]),
+                     "redundant": bool(row["redundant"])} for row in rows]
 
-    def set_aside(self, photo_ids: Iterable[int]) -> int:
-        """Set aside exactly these photos (photos the operator kept stay in), returning how many changed. Set-aside
-        photos stay with their cow but count for nothing: recognition, calibration and training leave them out."""
+    def _flag_exactly(self, column: str, photo_ids: Iterable[int]) -> int:
         chosen = sorted(set(photo_ids))
         with self.connect() as db:
             marks = ",".join("?" * len(chosen))
             flagged = f"id IN ({marks})" if chosen else "0"
-            return db.execute(f"UPDATE photos SET set_aside = ({flagged} AND verified = 0) "
-                              f"WHERE set_aside != ({flagged} AND verified = 0)", chosen + chosen).rowcount
+            return db.execute(f"UPDATE photos SET {column} = ({flagged} AND verified = 0) "
+                              f"WHERE {column} != ({flagged} AND verified = 0)", chosen + chosen).rowcount
+
+    def set_aside(self, photo_ids: Iterable[int]) -> int:
+        """Set aside exactly these photos (photos the operator kept stay in), returning how many changed. Set-aside
+        photos stay with their cow but count for nothing: recognition, calibration and training leave them out."""
+        return self._flag_exactly("set_aside", photo_ids)
+
+    def set_redundant(self, photo_ids: Iterable[int]) -> int:
+        """Mark exactly these photos as repeating a better view of their cow (photos the operator kept stay in),
+        returning how many changed. Like set-aside photos they count for nothing, but nothing is wrong with them."""
+        return self._flag_exactly("redundant", photo_ids)
 
     def keep_photo(self, photo_id: int) -> None:
         """The operator checked this photo: it is her, never to be set aside again."""
         with self.connect() as db:
-            if db.execute("UPDATE photos SET verified = 1, set_aside = 0 WHERE id = ?", (photo_id,)).rowcount == 0:
+            if db.execute("UPDATE photos SET verified = 1, set_aside = 0, redundant = 0 WHERE id = ?",
+                          (photo_id,)).rowcount == 0:
                 raise NotFound("Cette photo n'existe plus.")
 
     def confirmed_since(self, moment: str) -> int:
         """Photos confirmed (by the operator or by two readings of an ear tag) since `moment` (ISO time)."""
         with self.connect() as db:
             return db.execute(f"SELECT COUNT(*) FROM photos WHERE origin IN ({','.join('?' * len(CONFIRMED))}) "
-                              "AND created_at >= ? AND set_aside = 0", (*CONFIRMED, moment)).fetchone()[0]
+                              "AND created_at >= ? AND set_aside = 0 AND redundant = 0",
+                              (*CONFIRMED, moment)).fetchone()[0]
 
     def set_box(self, photo_id: int, box: list[int]) -> None:
         """Record where the cow is in a photo ([] when none was found) and drop embeddings of the old framing."""
@@ -438,7 +452,7 @@ class Library:
         with self.connect() as db:
             if db.execute("SELECT 1 FROM cows WHERE id = ?", (cow_id,)).fetchone() is None:
                 raise NotFound("Cette vache n'existe plus.")
-            if db.execute("UPDATE photos SET cow_id = ?, verified = 1, set_aside = 0 WHERE id = ?",
+            if db.execute("UPDATE photos SET cow_id = ?, verified = 1, set_aside = 0, redundant = 0 WHERE id = ?",
                           (cow_id, photo_id)).rowcount == 0:
                 raise NotFound("Cette photo n'existe plus.")
 

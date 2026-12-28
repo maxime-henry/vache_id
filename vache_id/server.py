@@ -41,8 +41,8 @@ from vache_id.census import FALLBACK_THRESHOLD, FLANK_ASPECT, MARGIN, NEW_COW_VI
 from vache_id.detection import SERVER_PROPOSALS, Detection, Detector, animal_labels, main_box, weakness
 from vache_id.engine import Engine, Gallery, default_device
 from vache_id.evaluation import (TOP_PHOTOS, group_of, herd_health, herd_report, mixed_views, rank_cows,
-                                 summary)
-from vache_id.library import Library, LibraryError
+                                 redundant_views, summary)
+from vache_id.library import Library, LibraryError, NotFound
 from vache_id.media import (MAX_SIDE, PHOTO_TYPES, VIDEO_TYPES, fingerprint, normalize, read_media, read_originals,
                             shrink)
 from vache_id.networks import BACKBONES, DROPOUT, EMBED_DIM, IMAGE_SIZE, ReIDNet, save_checkpoint
@@ -137,6 +137,11 @@ class AnswerIn(BaseModel):
     cow_id: int | None = None
     number: str | None = Field(None, min_length=1, max_length=80)
     keep: list[int] | None = None
+
+
+class DismissIn(BaseModel):
+    """The queued cows to drop: those the operator saw, not any a census queued meanwhile."""
+    ids: list[int]
 
 
 class PhotoPatch(BaseModel):
@@ -400,7 +405,8 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
 
     def recalibrate() -> dict | None:
         """Set aside the census views that fit their cow far worse than her other views from the same clip (a
-        neighbour the track took for her), then calibrate the default model's threshold on photos of different days,
+        neighbour the track took for her), leave out the frames that repeat a better view of the same clip, then
+        calibrate the default model's threshold on photos of different days,
         unless it was set by hand. Returns the calibration recorded in the model's metrics."""
         model_id = library.preference("default_model")
         if model_id is None:
@@ -414,10 +420,18 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
                     gallery = finished.value
                     break
             photos = {photo["id"]: photo for photo in library.photos()}
-            library.set_aside(mixed_views(gallery.cow_ids, gallery.vectors, gallery.photo_ids,
-                                          np.array([group_of(photos[int(photo)]) for photo in gallery.photo_ids])))
+            clips = np.array([group_of(photos[int(photo)]) for photo in gallery.photo_ids])
+            library.set_aside(mixed_views(gallery.cow_ids, gallery.vectors, gallery.photo_ids, clips))
             photos = {photo["id"]: photo for photo in library.photos()}
-            active = np.array([not photos[int(photo)]["set_aside"] for photo in gallery.photo_ids], dtype=bool)
+            # Photos the operator kept are kept first: the frames repeating them are the ones left out.
+            order = np.array([(photos[int(photo)]["verified"], photos[int(photo)]["width"] * photos[int(photo)]["height"])
+                              for photo in gallery.photo_ids], dtype=np.float64)
+            library.set_redundant(redundant_views(
+                gallery.cow_ids, gallery.vectors, gallery.photo_ids, clips, order[:, 0] * 1e12 + order[:, 1],
+                skip=[photo for photo, item in photos.items() if item["set_aside"]]))
+            photos = {photo["id"]: photo for photo in library.photos()}
+            active = np.array([not (photos[int(photo)]["set_aside"] or photos[int(photo)]["redundant"])
+                               for photo in gallery.photo_ids], dtype=bool)
             model = library.model(model_id)
             learned = set(model["metrics"].get("training_photo_ids") or [])
             ids, cows = gallery.photo_ids[active], gallery.cow_ids[active]
@@ -435,7 +449,9 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
             calibration = {"source": "manual" if manual else "auto", "at": _now(),
                            "queries": report["queries"] if report else 0, "cows": len(spread),
                            "needed": {"queries": CALIBRATION_QUERIES, "cows": CALIBRATION_COWS},
-                           "set_aside": int((~active).sum()), "suggested": report["threshold"] if enough else None}
+                           "set_aside": sum(photos[int(photo)]["set_aside"] for photo in gallery.photo_ids),
+                           "redundant": sum(photos[int(photo)]["redundant"] for photo in gallery.photo_ids),
+                           "suggested": report["threshold"] if enough else None}
             library.update_model(model_id, threshold=calibration["suggested"] if enough and not manual else None,
                                  metrics={**model["metrics"], "calibration": calibration})
             return calibration
@@ -1127,6 +1143,17 @@ def create_app(data_dir: Path, *, pretrained: bool = True, detector: Detector | 
     def dismiss_pending(pending_id: int) -> Response:
         library.delete_pending(pending_id)
         return Response(status_code=204)
+
+    @app.post("/api/pending/dismiss")
+    def dismiss_all_pending(body: DismissIn) -> dict:
+        dismissed = 0
+        for pending_id in set(body.ids):
+            try:
+                library.delete_pending(pending_id)
+                dismissed += 1
+            except NotFound:
+                pass
+        return {"dismissed": dismissed}
 
     live: dict[str, LiveSession] = {}
     live_lock = threading.Lock()

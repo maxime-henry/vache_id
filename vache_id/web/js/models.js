@@ -92,7 +92,8 @@ export default function modelsView(root) {
     const done = model.metrics.calibration;
     if (!done) return null;
     const when = date(done.at);
-    const aside = done.set_aside ? ` ${done.set_aside} ${done.set_aside === 1 ? "photo qui ne ressemblait pas à sa vache a été mise" : "photos qui ne ressemblaient pas à leur vache ont été mises"} de côté.` : "";
+       const aside = (done.set_aside ? ` ${done.set_aside} ${done.set_aside === 1 ? "photo qui ne ressemblait pas à sa vache a été mise" : "photos qui ne ressemblaient pas à leur vache ont été mises"} de côté.` : "")
+         + (done.redundant ? ` ${done.redundant} ${done.redundant === 1 ? "image qui répétait une meilleure vue de la même vidéo est ignorée" : "images qui répétaient une meilleure vue de la même vidéo sont ignorées"}.` : "");
     if (done.source === "manual") {
       return h("p", { class: "caption calibration" }, `Threshold réglé à la main le ${when}.${done.suggested != null ? ` Le calibrage automatique proposerait ${done.suggested.toFixed(3)}.` : ""}${aside} `,
         button("Revenir au calibrage automatique", () => update(model, { auto_threshold: true }), "plain small"));
