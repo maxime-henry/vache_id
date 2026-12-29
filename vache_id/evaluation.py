@@ -26,7 +26,26 @@ def group_of(photo: dict) -> str:
     Frames a second apart look almost alike: in an evaluation they must not vouch for each other.
     """
     clip, separator, _ = photo["source"].rpartition(" · ")
-    return f"{clip}@{photo['created_at'][:10]}" if separator else f"#{photo['id']}"
+    return f"{clip}@{photo.get('captured_on') or photo['created_at'][:10]}" if separator else f"#{photo['id']}"
+
+
+def different_days(days: np.ndarray, known: np.ndarray) -> np.ndarray:
+    """Which pairs of photos were surely taken on different days (photos x photos). An estimated day (`known` False) is
+    the latest it can be: it only differs for sure from a later known day."""
+    order = np.unique(np.asarray(days, dtype=str), return_inverse=True)[1].reshape(-1)
+    known = np.asarray(known, dtype=bool)
+    both = known[:, None] & known[None, :] & (order[:, None] != order[None, :])
+    before = ~known[:, None] & known[None, :] & (order[:, None] < order[None, :])
+    return both | before | before.T
+
+
+def distinct_days(photos: list[tuple[str, bool]]) -> int:
+    """How many different days (day, known) pairs surely cover (see different_days)."""
+    known = {day for day, sure in photos if sure}
+    estimated = {day for day, sure in photos if not sure}
+    if not known:
+        return min(1, len(estimated))
+    return len(known) + bool(estimated and min(estimated) < min(known))
 
 
 def wilson(hits: int, total: int, z: float = 1.96) -> tuple[float, float] | None:
@@ -95,20 +114,26 @@ def suggest_threshold(impostor: np.ndarray, target: float = TARGET_FALSE_ACCEPTS
 
 def retrieval_report(queries: np.ndarray, query_cows: np.ndarray, gallery: np.ndarray,
                      gallery_cows: np.ndarray, *, leave_one_out: bool = False,
-                     query_groups: np.ndarray | None = None, gallery_groups: np.ndarray | None = None) -> dict:
+                     query_groups: np.ndarray | None = None, gallery_groups: np.ndarray | None = None,
+                     own_pairs: np.ndarray | None = None) -> dict:
     """Score each query against the gallery the same way recognition does.
 
     `genuine` is the score of the query's own cow (see best_per_cow). `impostor` is the best score of any other cow,
     which is what an unknown cow would score. With groups (see group_of), a query
-    is never compared with photos of its own group, so the frames of a clip cannot vouch for each other.
+    is never compared with photos of its own group, so the frames of a clip cannot vouch for each other. `own_pairs`
+    (queries x photos) further restricts which photos of its own cow a query is compared with, such as those of other
+    days; other cows keep all theirs, since leaving out their closest photos would make mistakes look rarer.
     """
     similarities = queries @ gallery.T
     if leave_one_out:
         np.fill_diagonal(similarities, -np.inf)
     if query_groups is not None and gallery_groups is not None:
         similarities[np.asarray(query_groups)[:, None] == np.asarray(gallery_groups)[None, :]] = -np.inf
+    if own_pairs is not None:
+        similarities[(np.asarray(query_cows)[:, None] == np.asarray(gallery_cows)[None, :]) & ~own_pairs] = -np.inf
     cows, per_cow = best_per_cow(similarities, gallery_cows)
     genuine, impostor, correct, ranks, precisions = [], [], [], [], []
+    checked = set()
     for row, cow in enumerate(query_cows):
         column = int(np.searchsorted(cows, cow))
         if column == len(cows) or cows[column] != cow or not np.isfinite(per_cow[row, column]):
@@ -123,6 +148,7 @@ def retrieval_report(queries: np.ndarray, query_cows: np.ndarray, gallery: np.nd
         hits = (gallery_cows[valid] == cow)[np.argsort(-similarities[row][valid])]
         precision = np.cumsum(hits) / np.arange(1, hits.size + 1)
         precisions.append(float((precision * hits).sum() / hits.sum()))
+        checked.add(int(cow))
         genuine.append(true_score)
         impostor.append(best_other)
         correct.append(rank == 1)
@@ -136,6 +162,7 @@ def retrieval_report(queries: np.ndarray, query_cows: np.ndarray, gallery: np.nd
     return {
         "queries": len(genuine),
         "cows": int(len(cows)),
+        "query_cows": len(checked),
         "rank1": float((rank == 1).mean()),
         "rank1_ci": wilson(int((rank == 1).sum()), len(rank)),
         "rank5": float((rank <= 5).mean()),
@@ -167,19 +194,36 @@ def with_unknown_cows(report: dict, unknown_scores: np.ndarray) -> dict:
 
 
 def herd_report(cow_ids: np.ndarray, vectors: np.ndarray, groups: np.ndarray,
-                queries: np.ndarray | None = None) -> dict:
+                queries: np.ndarray | None = None, own_pairs: np.ndarray | None = None) -> dict:
     """The herd evaluated on itself: each photo (those flagged in `queries`, by default all) against every photo
-    outside its group. A tuned model's training photos should not be queries: it has learned them by heart."""
+    outside its group (and, for its own cow, only those in `own_pairs`, photos x photos: see retrieval_report). A tuned model's
+    training photos should not be queries: it has learned them by heart."""
     queries = np.ones(len(cow_ids), dtype=bool) if queries is None else np.asarray(queries, dtype=bool)
     if len(cow_ids) and not queries.any():
         raise ValueError("Toutes les photos du troupeau ont servi à entraîner ce modèle : ajoutez-en de nouvelles "
                          "pour l'évaluer.")
     groups = np.asarray(groups)
     report = retrieval_report(vectors[queries], cow_ids[queries], vectors, cow_ids,
-                              query_groups=groups[queries], gallery_groups=groups)
+                              query_groups=groups[queries], gallery_groups=groups,
+                              own_pairs=None if own_pairs is None else own_pairs[queries])
     sizes = dict(zip(*np.unique(groups, return_counts=True)))
     return {**report, "clip_photos": int(sum(sizes[group] > 1 for group in groups[queries])),
             "training_photos": int((~queries).sum())}
+
+
+def day_reports(cow_ids: np.ndarray, vectors: np.ndarray, groups: np.ndarray, queries: np.ndarray, days: np.ndarray,
+                known: np.ndarray) -> dict[str, dict | None]:
+    """The herd evaluated against photos of the right cow from other days only ("other_day": what recognizing her
+    tomorrow takes) and from the same day, or possibly so ("same_day": easier, same light and dirt). None when no
+    photo can be checked that way."""
+    apart = different_days(days, known)
+    reports = {}
+    for name, pairs in (("other_day", apart), ("same_day", ~apart)):
+        try:
+            reports[name] = herd_report(cow_ids, vectors, groups, queries, pairs)
+        except ValueError:
+            reports[name] = None
+    return reports
 
 
 def mixed_views(cow_ids: np.ndarray, vectors: np.ndarray, photo_ids: np.ndarray, groups: np.ndarray) -> list[int]:
@@ -279,6 +323,6 @@ def herd_health(cow_ids: np.ndarray, vectors: np.ndarray, groups: np.ndarray,
 
 
 def summary(report: dict) -> dict:
-    keys = ("queries", "cows", "rank1", "rank1_ci", "rank5", "mAP", "threshold", "identification_rate",
-            "false_accept_rate", "unknown_queries", "open_set_accuracy", "clip_photos", "training_photos")
+    keys = ("basis", "by_day", "queries", "cows", "query_cows", "rank1", "rank1_ci", "rank5", "mAP", "threshold",
+            "identification_rate", "false_accept_rate", "unknown_queries", "open_set_accuracy", "clip_photos", "training_photos")
     return {key: report[key] for key in keys if key in report}

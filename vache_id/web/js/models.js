@@ -61,11 +61,20 @@ export default function modelsView(root) {
         stat("Meilleure epoch", `${bestEpoch} sur ${epochs.length}`, null, HELP.bestEpoch)));
     }
     if (evaluation) {
+      if (evaluation.by_day) lines.push(dayLines(evaluation.by_day));
       const range = interval(evaluation.rank1_ci);
       lines.push(h("p", { class: "caption" },
         `Dernière évaluation sur le troupeau : Rank-1 ${percent(evaluation.rank1)}${range ? ` (95% CI ${range})` : ""} · mAP ${percent(evaluation.mAP)} sur ${evaluation.queries} photos.`));
     }
     return lines;
+  }
+
+  // Accuracy against photos of the same cow from another day (what matters at the next milking) and from the same one.
+  function dayLines(byDay) {
+    const line = (label, item) => h("p", { class: "caption" }, h("b", {}, label), item
+      ? ` : Rank-1 ${percent(item.rank1)}${item.rank1_ci ? ` (95% CI ${interval(item.rank1_ci)})` : ""} · ${item.queries} ${item.queries === 1 ? "photo" : "photos"} de ${item.query_cows} ${item.query_cows === 1 ? "vache" : "vaches"}`
+      : " : aucune photo à comparer.");
+    return h("div", { class: "day-lines" }, line("Autre jour", byDay.other_day), line("Même jour, ou jour incertain", byDay.same_day));
   }
 
   function stat(label, value, extra, help) {
@@ -99,7 +108,7 @@ export default function modelsView(root) {
         button("Revenir au calibrage automatique", () => update(model, { auto_threshold: true }), "plain small"));
     }
     if (done.suggested != null) {
-      return h("p", { class: "caption calibration" }, `Calibré automatiquement le ${when} sur ${done.queries} photos de ${done.cows} vaches, chacune comparée aux photos de ses autres jours.${aside}`);
+      return h("p", { class: "caption calibration" }, `Calibré automatiquement le ${when} sur ${done.queries} photos de ${done.cows} vaches, chacune comparée aux photos de sa vache prises un autre jour.${aside}`);
     }
     return h("p", { class: "caption calibration" }, `Pas encore calibré sur ce troupeau (${when}) : il faut des photos d'autres jours, ${done.queries} comparaisons et ${done.cows} vaches pour l'instant, sur ${done.needed?.queries ?? 20} et ${done.needed?.cows ?? 3}. Confirmez des vaches dans Identifier ou dans « À identifier ».${aside}`);
   }
@@ -209,6 +218,10 @@ export default function modelsView(root) {
       use.hidden = model.threshold != null && Math.abs(model.threshold - threshold) < 0.0005;
     }
     put(panel, 
+      report.by_day ? dayLines(report.by_day) : null,
+      h("p", { class: "caption" }, report.basis === "other_day"
+        ? "Les chiffres et le threshold suggéré ci-dessous comparent chaque photo aux photos de sa vache prises un autre jour."
+        : `Pas encore assez de photos d'autres jours (${report.by_day?.other_day?.queries ?? 0} sur ${report.needed?.queries ?? 20}, de ${report.by_day?.other_day?.query_cows ?? 0} vaches sur ${report.needed?.cows ?? 3}) : les chiffres ci-dessous mêlent des photos du même jour et sont optimistes.`),
       h("div", { class: "stat-row" },
         stat("Rank-1", percent(report.rank1), null, HELP.rank1), stat("Rank-5", percent(report.rank5), null, HELP.rank5),
         stat("mAP", percent(report.mAP), null, HELP.mAP),
@@ -239,13 +252,16 @@ export default function modelsView(root) {
     sync();
   }
 
-  let shown = store.models;
-  const unsubscribe = store.subscribe(() => {
+  // The models already loaded show at once; the server's answer redraws them only when it differs.
+  let shown = null;
+  const draw = () => {
     if (store.models === shown) return;
     shown = store.models;
     renderList();
-  });
+  };
+  if (store.models.length) draw();
+  const unsubscribe = store.subscribe(() => { if (shown || store.models.length) draw(); });
   api("/backbones").then(renderCatalog).catch((error) => toast(error.message, "error"));
-  refresh("models", "status").catch((error) => toast(error.message, "error")).finally(() => initial.remove());
+  refresh("models", "status").then(draw).catch((error) => toast(error.message, "error")).finally(() => initial.remove());
   return unsubscribe;
 }

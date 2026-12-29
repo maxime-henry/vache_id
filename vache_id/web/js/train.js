@@ -263,12 +263,19 @@ export default function trainView(root) {
     );
   }
 
-  let seen = { models: store.models, cows: store.cows, job: store.job, status: store.status };
+  // What is already loaded shows at once; the server's answer redraws only what differs.
+  let seen = { models: null, cows: null, job: store.job, status: store.status };
+  const drawForm = () => {
+    if (store.models === seen.models && store.cows === seen.cows) return;
+    seen = { ...seen, models: store.models, cows: store.cows };
+    renderForm();
+  };
+  if (store.models.length) {
+    drawForm();
+    renderSuggestion();
+  }
   const unsubscribe = store.subscribe(() => {
-    if (store.models !== seen.models || store.cows !== seen.cows) {
-      seen = { ...seen, models: store.models, cows: store.cows };
-      renderForm();
-    }
+    if (seen.models || store.models.length) drawForm();
     if (store.job !== seen.job || store.status !== seen.status) {
       seen = { ...seen, job: store.job, status: store.status };
       renderLive();
@@ -277,7 +284,7 @@ export default function trainView(root) {
     }
   });
   Promise.all([refresh("models", "cows", "status"), api("/training")])
-    .then(([, jobs]) => { if (jobs[0] && jobs[0].id !== store.job?.id) watchJob(jobs[0]); else { renderLive(); } })
+    .then(([, jobs]) => { drawForm(); renderSuggestion(); if (jobs[0] && jobs[0].id !== store.job?.id) watchJob(jobs[0]); else { renderLive(); } })
     .catch((error) => toast(error.message, "error"))
     .finally(() => { loadModels.remove(); loadJobs.remove(); });
   return unsubscribe;

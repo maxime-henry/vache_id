@@ -2,7 +2,7 @@
 // onnxruntime-web: on the graphics chip (WebGPU) when the phone has one, else on its CPU (WebAssembly). The server
 // only hands over the exported models, downloaded once and kept in the phone's cache, and the herd's embeddings.
 // select() and weakness() mirror vache_id/detection.py, Tracker (and Track.view) mirrors vache_id/tracking.py,
-// matches() mirrors server._matches and crop() census.view_flaw's size and crowding checks: keep them in step.
+// matches() mirrors server._matches and cropCow() census.view_flaw's size and crowding checks: keep them in step.
 // Their thresholds come from the server with the gallery.
 import { TOUCH, cowLabel, failure, ndjson, store } from "./core.js";
 
@@ -119,7 +119,7 @@ export async function openLocal(modelId, onStep, { preferKept = false, active = 
       await keepGallery(modelId, gallery);
     } catch (error) {
       // A network failure can still be handled with the last saved herd.
-      if (!(error instanceof TypeError)) throw error;
+      if (!error.network) throw error;
       gallery = await keptGallery(modelId);
       if (!gallery) throw error;
     }
@@ -382,6 +382,21 @@ const CROP_SIDE = 1280;
 const MIN_CROP_SIDE = 96;
 const CROWDED = 0.5;
 
+// The cow inside `box` (fractions of the picture), cut from the full-size picture as a JPEG, or null when she is
+// too small or another cow's box covers too much of her. The picture is read before this returns.
+export async function cropCow(source, box, boxes, sourceWidth, sourceHeight) {
+  const pixels = (item) => item.map((value, axis) => value * (axis % 2 ? sourceHeight : sourceWidth));
+  const [x1, y1, x2, y2] = pixels(box);
+  const width = x2 - x1, height = y2 - y1;
+  const crowded = boxes.some((other) => other !== box && overlap(pixels(other), [x1, y1, x2, y2]) >= CROWDED * width * height);
+  if (Math.min(width, height) < MIN_CROP_SIDE || crowded) return null;
+  const scale = Math.min(1, CROP_SIDE / Math.max(width, height));
+  const canvas = document.createElement("canvas");
+  Object.assign(canvas, { width: Math.round(width * scale), height: Math.round(height * scale) });
+  canvas.getContext("2d").drawImage(source, x1, y1, width, height, 0, 0, canvas.width, canvas.height);
+  return new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
+}
+
 class Recognizer {
   constructor({ ort, detector, embedder, gallery, hardware }) {
     Object.assign(this, { ort, detector, embedder, hardware });
@@ -404,7 +419,8 @@ class Recognizer {
     const values = new Float32Array(bytes.buffer);
     this.vectors = this.photoIds.map((_, row) => values.subarray(row * gallery.dim, (row + 1) * gallery.dim));
     this.frameCanvas = document.createElement("canvas");
-    this.cropCanvas = document.createElement("canvas");
+    // The latest frame at full size, frozen while it is analyzed: the camera moves on meanwhile.
+    this.picture = document.createElement("canvas");
     this.reset();
   }
 
@@ -465,11 +481,9 @@ class Recognizer {
   }
 
   // Crops come from the full-size camera image, like herd photos: sharper than the shrunk detector frame.
-  async embed(source, boxes, scale, width, height) {
-    const size = this.size;
-    Object.assign(this.cropCanvas, { width, height });
-    const context = this.cropCanvas.getContext("2d", { willReadFrequently: true });
-    context.drawImage(source, 0, 0, width, height);
+  async embed(boxes, scale) {
+    const size = this.size, { width, height } = this.picture;
+    const context = this.picture.getContext("2d", { willReadFrequently: true });
     const plane = size * size;
     const input = new Float32Array(3 * plane * boxes.length);
     boxes.forEach(([x1, y1, x2, y2], index) => {
@@ -489,14 +503,16 @@ class Recognizer {
     const started = performance.now();
     const scale = Math.min(1, MAX_SIDE / Math.max(sourceWidth, sourceHeight));
     const width = Math.max(1, Math.round(sourceWidth * scale)), height = Math.max(1, Math.round(sourceHeight * scale));
-    const detections = this.rules ? await this.detect(source, width, height) : [null];
+    Object.assign(this.picture, { width: sourceWidth, height: sourceHeight });
+    this.picture.getContext("2d", { willReadFrequently: true }).drawImage(source, 0, 0, sourceWidth, sourceHeight);
+    const detections = this.rules ? await this.detect(this.picture, width, height) : [null];
     this.index += 1;
     if (!detections.length) {
       this.tracker.update([], [], []);
       return { index: this.index, cows: [], elapsed: Math.round(performance.now() - started) };
     }
     const boxes = detections.map((item) => item?.box ?? [0, 0, width, height]);
-    const vectors = await this.embed(source, boxes, scale, sourceWidth, sourceHeight);
+    const vectors = await this.embed(boxes, scale);
     const weak = detections.map((item) => (item ? weakness(item, width, height, this.rules) : null));
     const tracks = this.tracker.update(boxes, vectors, weak.map((flaw) => flaw == null));
     const cows = tracks.map((track, index) => {
@@ -510,21 +526,6 @@ class Recognizer {
       };
     });
     return { index: this.index, cows, elapsed: Math.round(performance.now() - started) };
-  }
-
-  // The cow inside `box` (fractions of the picture), cut from the full-size picture as a JPEG, or null when she is
-  // too small or another cow's box covers too much of her.
-  async crop(source, box, boxes, sourceWidth, sourceHeight) {
-    const [x1, y1, x2, y2] = box.map((value, axis) => value * (axis % 2 ? sourceHeight : sourceWidth));
-    const width = x2 - x1, height = y2 - y1;
-    const crowded = boxes.some((other) => other !== box && overlap(other.map((value, axis) => value * (axis % 2 ? sourceHeight : sourceWidth)),
-      [x1, y1, x2, y2]) >= CROWDED * width * height);
-    if (Math.min(width, height) < MIN_CROP_SIDE || crowded) return null;
-    const scale = Math.min(1, CROP_SIDE / Math.max(width, height));
-    const canvas = document.createElement("canvas");
-    Object.assign(canvas, { width: Math.round(width * scale), height: Math.round(height * scale) });
-    canvas.getContext("2d").drawImage(source, x1, y1, width, height, 0, 0, canvas.width, canvas.height);
-    return new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
   }
 
   async photo(file) {
@@ -542,7 +543,7 @@ class Recognizer {
       for (const cow of result.cows) {
         // Only good views may join the herd, as on the server.
         cow.crop = cow.weakness || (this.rules && !cow.detected) ? null
-          : await this.crop(image, cow.box, boxes, image.width, image.height);
+          : await cropCow(image, cow.box, boxes, image.width, image.height);
         cow.views = cow.crop ? 1 : 0;
       }
       return { ...result, preview: canvas.toDataURL("image/jpeg").split(",")[1] };

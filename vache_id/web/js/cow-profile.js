@@ -20,13 +20,14 @@ export function activeMilkExclusions(cow) {
   return Object.entries(cow.milk_exclusions ?? {}).filter(([, end]) => isActive(end, today));
 }
 
-// The milk answer at a glance: "Lait OK", or which teats to keep out of the tank and until when. Offline, the
-// instructions are a kept copy: to check before milking.
+// The milk answer at a glance: "Lait OK", or which teats to keep out of the tank and until when. Offline, or until the
+// server has answered, the instructions are a kept copy: to check before milking.
 export function milkStatus(cow, { large = false } = {}) {
   if (!cow?.milk_exclusions) return h("p", { class: "caption" }, "Consignes de traite indisponibles.");
   const active = activeMilkExclusions(cow);
   const size = large ? " large" : "";
-  const copy = store.offline ? h("span", { class: "milk-copy" }, "copie hors ligne, à vérifier") : null;
+  const copy = store.offline ? h("span", { class: "milk-copy" }, "copie hors ligne, à vérifier")
+    : store.confirmed ? null : h("span", { class: "milk-copy" }, "copie enregistrée, vérification…");
   if (!active.length) return h("p", { class: `milk-status ok${size}` }, h("strong", {}, "Lait OK"), copy);
   return h("p", { class: `milk-status alert${size}`, role: "alert" },
     h("strong", {}, "Lait à écarter"),

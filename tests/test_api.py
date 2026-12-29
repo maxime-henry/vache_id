@@ -1,10 +1,12 @@
 import base64
 import json
 import sqlite3
+import struct
 import tempfile
 import time
 import unittest
 from contextlib import closing
+from datetime import UTC, date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
@@ -21,7 +23,7 @@ from vache_id.detection import Detection, is_cut, select, weakness
 from vache_id.engine import Engine
 from vache_id.evaluation import group_of, herd_report, retrieval_report, suggest_threshold
 from vache_id.library import SCHEMA, Library
-from vache_id.media import read_media
+from vache_id.media import capture_day, read_media
 from vache_id.server import create_app
 from vache_id.tracking import Tracker
 from vache_id.training import split_photos
@@ -46,6 +48,17 @@ def clip(path: Path, seconds: int) -> bytes:
         writer.write(np.full((64, 64, 3), index * 3, dtype=np.uint8))
     writer.release()
     return path.read_bytes()
+
+
+def shot(seed: int, day: str | None = None, size: tuple[int, int] = (96, 96)) -> bytes:
+    """A JPEG, with the day it was taken in its EXIF when given."""
+    pixels = np.random.default_rng(seed).integers(0, 255, (size[1], size[0], 3), dtype=np.uint8)
+    exif = Image.Exif()
+    if day:
+        exif.get_ifd(0x8769)[0x9003] = f"{day.replace('-', ':')} 10:00:00"
+    with BytesIO() as buffer:
+        Image.fromarray(pixels).save(buffer, format="JPEG", exif=exif)
+        return buffer.getvalue()
 
 
 def events(response) -> list[dict]:
@@ -525,7 +538,8 @@ class ApiTests(unittest.TestCase):
                 image = Image.open(BytesIO(photo(100 * index + shot))).convert("RGB")
                 # Four frames of a census clip, and two photos taken another time.
                 source = f"barn{index}.mov · {shot}s" if shot < 4 else f"{index}-{shot}.jpg"
-                photo_id = library.add_photo(cow["id"], image, source, [0, 0, 96, 96])["id"]
+                taken = {"captured_on": "2026-12-01" if shot < 4 else "2026-12-02", "captured_known": True}
+                photo_id = library.add_photo(cow["id"], image, source, [0, 0, 96, 96], taken=taken)["id"]
                 vector = directions[index] + 0.1 * rng.normal(size=32)
                 vectors[photo_id] = vector / np.linalg.norm(vector)
                 photos.append(photo_id)
@@ -543,8 +557,8 @@ class ApiTests(unittest.TestCase):
                           calibration["redundant"]), ("auto", 22, 4, 1, 1))
         self.assertEqual(library.model(model["id"])["threshold"], calibration["suggested"])
         first = self.client.get("/api/cows").json()[0]
-        self.assertEqual((first["set_aside"], first["days"], first["views"]), (1, 1, {"head": 4, "flank": 0}))
-        self.assertEqual(first["missions"], ["one_day", "no_flank", "low_res", "set_aside"])
+        self.assertEqual((first["set_aside"], first["days"], first["views"]), (1, 2, {"head": 4, "flank": 0}))
+        self.assertEqual(first["missions"], ["no_flank", "low_res", "set_aside"])
         self.assertEqual([photo["id"] for photo in library.photos(first["id"]) if photo["redundant"]], [repeat])
 
         for kept in (odd, repeat):
@@ -565,6 +579,171 @@ class ApiTests(unittest.TestCase):
         with patch.object(server, "RETRAIN_PHOTOS", 1):
             retraining = self.client.get("/api/status").json()["retraining"]
         self.assertEqual((retraining["new_photos"], retraining["ready"]), (1, True))
+
+    def test_photos_of_one_day_never_calibrate_the_threshold(self):
+        model = self.model()
+        self.client.patch(f"/api/models/{model['id']}", json={"threshold": 0.7, "auto_threshold": True})
+        library = Library(self.root / "library")
+        rng = np.random.default_rng(0)
+        vectors = {}
+        for index in range(4):
+            cow = library.create_cow(f"900{index}")
+            for number in range(6):
+                image = Image.open(BytesIO(photo(100 * index + number))).convert("RGB")
+                taken = {"captured_on": "2026-12-01", "captured_known": number > 0}
+                added = library.add_photo(cow["id"], image, f"{number}.jpg", [0, 0, 96, 96], taken=taken)
+                vector = rng.normal(size=32)
+                vectors[added["id"]] = vector / np.linalg.norm(vector)
+        library.store_embeddings(model["id"], vectors.items())
+        calibration = self.client.app.state.recalibrate()
+        self.assertEqual((calibration["queries"], calibration["cows"], calibration["suggested"]), (0, 0, None))
+        self.assertEqual(library.model(model["id"])["threshold"], 0.7)
+        report = events(self.client.post(f"/api/models/{model['id']}/evaluate"))[-1]
+        self.assertEqual((report["basis"], report["by_day"]["other_day"]), ("all", None))
+        self.assertEqual((report["by_day"]["same_day"]["queries"], report["by_day"]["same_day"]["query_cows"]), (24, 4))
+
+        # Another known day for each cow: both accuracies are told apart, and the threshold follows the other days.
+        with library.connect() as db:
+            db.execute("UPDATE photos SET captured_on = '2026-12-05', captured_known = 1 WHERE source IN ('4.jpg', '5.jpg')")
+        report = events(self.client.post(f"/api/models/{model['id']}/evaluate"))[-1]
+        self.assertEqual((report["basis"], report["by_day"]["other_day"]["queries"]), ("other_day", 24))
+        self.assertEqual(self.client.app.state.recalibrate()["queries"], 24)
+
+    def test_herds_saved_before_capture_days_date_their_photos_from_the_upload_as_an_estimate(self):
+        root = self.root / "older"
+        root.mkdir()
+        dated = ",\n    captured_on TEXT,\n    captured_known INTEGER NOT NULL DEFAULT 0,\n    side TEXT"
+        self.assertEqual(SCHEMA.count(dated), 2)
+        with closing(sqlite3.connect(root / "library.sqlite3")) as db, db:
+            db.executescript(SCHEMA.replace(dated, ""))
+            db.execute("INSERT INTO cows (number, created_at) VALUES ('8034', '2026-11-02T10:00:00+00:00')")
+            db.execute("INSERT INTO photos (cow_id, fingerprint, width, height, source, created_at)"
+                       " VALUES (1, 'f', 300, 100, 'a.jpg', '2026-11-03T10:00:00+00:00')")
+            db.execute("INSERT INTO pending (source, created_at, tags) VALUES ('b.mov', '2026-11-04T10:00:00+00:00', '{\"reads\": []}')")
+            db.execute("INSERT INTO pending_views (pending_id, source, width, height) VALUES (1, 'b.mov', 10, 10)")
+        for _ in range(2):  # Opening it again changes nothing.
+            library = Library(root)
+            [old] = library.photos()
+            self.assertEqual((old["captured_on"], old["captured_known"], old["side"]), ("2026-11-03", False, None))
+            [view] = library.pending_item(1)["views"]
+            self.assertEqual((view["captured_on"], view["captured_known"]), ("2026-11-04", False))
+        self.assertEqual((library.cow(1)["days"], library.cow(1)["sides"]), (1, {"left": 0, "right": 0, "unknown": 1}))
+
+    def test_the_capture_day_follows_uploads_census_queue_and_offline_answers(self):
+        cow = self.client.post("/api/cows", json={"number": "8034"}).json()
+        url = f"/api/cows/{cow['id']}/media"
+        days = lambda cow_id: [(item["captured_on"], item["captured_known"])
+                               for item in self.client.get(f"/api/cows/{cow_id}/photos").json()]
+        files = [("files", (f"{seed}.jpg", contents, "image/jpeg"))
+                 for seed, contents in ((1, shot(1, "2026-11-01")), (2, shot(2)), (3, shot(3)))]
+        self.client.post(url, files=files, data={"taken": ["~2026-12-01", "2026-11-05", "~2026-11-06"]})
+        self.assertEqual(days(cow["id"]), [("2026-11-01", True), ("2026-11-05", True), ("2026-11-06", False)])
+        self.client.post(f"{url}?stream=true", files=[("files", ("4.jpg", shot(4, "2026-11-01"), "image/jpeg"))],
+                         data={"filmed_on": "2026-10-20"})
+        self.assertEqual(days(cow["id"])[-1], ("2026-10-20", True))
+        future = (datetime.now(UTC).date() + timedelta(days=9)).isoformat()
+        self.assertEqual(self.client.post(url, files=files, data={"filmed_on": future}).status_code, 422)
+
+        model = self.model()
+        self.client.patch(f"/api/models/{model['id']}", json={"threshold": 1})
+        self.client = local_client(create_app(self.root / "library", pretrained=False, detector=TileDetector()))
+        stream = events(self.client.post("/api/census", data={"model_id": model["id"], "taken": ["~2026-11-09"]},
+                                         files=[("files", ("s.jpg", shot(9, "2026-11-08"), "image/jpeg"))]))
+        [queued] = [event["pending_id"] for event in stream if event["type"] == "cow"]
+        [item] = self.client.get("/api/pending").json()
+        self.assertEqual((item["views"][0]["captured_on"], item["views"][0]["captured_known"]), ("2026-11-08", True))
+        view = item["views"][0]["id"]
+        self.assertEqual(self.client.patch(f"/api/pending/views/{view}", json={"side": "left"}).status_code, 204)
+        answered = self.client.post(f"/api/pending/{queued}/answer", json={"number": "8040"}).json()
+        [kept] = self.client.get(f"/api/cows/{answered['cow']['id']}/photos").json()
+        self.assertEqual((kept["captured_on"], kept["captured_known"], kept["side"]), ("2026-11-08", True, "left"))
+
+        sent = self.client.post("/api/confirmations", data={"number": "8050", "taken": "2026-11-12"},
+                                files=[("files", ("vue.jpg", shot(12), "image/jpeg"))]).json()
+        self.assertEqual(days(sent["cow"]["id"]), [("2026-11-12", True)])
+
+    def test_flanks_are_told_apart_and_the_missing_one_is_asked_for(self):
+        cow = self.client.post("/api/cows", json={"number": "8034"}).json()
+        self.client.post(f"/api/cows/{cow['id']}/media", files=[
+            ("files", (f"{seed}.jpg", shot(seed, "2026-11-01", (400, 200)), "image/jpeg")) for seed in (1, 2)])
+        path = f"/api/cows/{cow['id']}"
+        first, second = [item["id"] for item in self.client.get(f"{path}/photos").json()]
+
+        def flanks() -> tuple:
+            missions = self.client.get(path).json()["missions"]
+            return tuple(key for key in missions if key in ("side_unknown", "no_left", "no_right"))
+
+        self.assertEqual(flanks(), ("side_unknown",))
+        self.assertEqual(self.client.patch(f"/api/photos/{first}", json={"side": "left"}).status_code, 204)
+        self.assertEqual(flanks(), ("side_unknown",))
+        self.client.patch(f"/api/photos/{second}", json={"side": "left"})
+        self.assertEqual(flanks(), ("no_right",))
+        self.client.patch(f"/api/photos/{second}", json={"side": "right"})
+        self.assertEqual((flanks(), self.client.get(path).json()["sides"]), ((), {"left": 1, "right": 1, "unknown": 0}))
+        self.client.patch(f"/api/photos/{second}", json={"side": None})
+        self.assertEqual(flanks(), ("side_unknown",))
+        self.assertEqual(self.client.patch(f"/api/photos/{first}", json={"side": "top"}).status_code, 422)
+        self.assertEqual(self.client.patch("/api/photos/999", json={"side": "left"}).status_code, 404)
+
+    def test_live_ear_tag_readings_add_up_and_an_absent_reader_says_so(self):
+        crop = {"file": ("vache.jpg", shot(1), "image/jpeg")}
+        self.assertEqual(self.client.post("/api/tags/read", files=crop).status_code, 503)
+        daisy = self.cow("Daisy", [1])
+        self.cow("Bella", [3])
+
+        class Tags:
+            number = "8034"
+
+            def read(self, image: Image.Image) -> list[eartags.Reading]:
+                return [eartags.Reading(self.number, 0.9)]
+
+        tags = Tags()
+        self.client = local_client(create_app(self.root / "library", pretrained=False, tag_reader=tags))
+
+        def read(view: int, reads: list, **data) -> dict:
+            return self.client.post("/api/tags/read", files=crop,
+                                    data={"view": view, "reads": json.dumps(reads), **data}).json()
+
+        once = read(0, [])
+        self.assertEqual((once["cow_id"], once["suggestions"][0]["name"]), (None, "8034 · Daisy"))
+        self.assertIsNone(read(0, once["reads"])["cow_id"])  # The same view again is no second reading.
+        self.assertIsNone(read(1, once["reads"], good=False)["cow_id"])
+        twice = read(1, once["reads"])
+        self.assertEqual((twice["cow_id"], twice["name"]), (daisy["id"], "8034 · Daisy"))
+        tags.number = "8035"
+        self.assertEqual(read(2, twice["reads"])["conflict"], ["8034", "8035"])
+        self.assertEqual(self.client.post("/api/tags/read", files=crop, data={"reads": "[1]"}).status_code, 422)
+
+        class Missing(Tags):
+            def available(self) -> bool:
+                return False
+
+        self.client = local_client(create_app(self.root / "library", pretrained=False, tag_reader=Missing()))
+        self.assertEqual(self.client.post("/api/tags/read", files=crop).status_code, 503)
+
+    def test_census_asks_when_the_ear_tag_and_the_coat_name_two_cows(self):
+        self.cow("Daisy", [1])
+        self.cow("Bella", [3])
+        model = self.model()
+        self.client.patch(f"/api/models/{model['id']}", json={"threshold": 0.5})
+        self.enterContext(patch.object(census, "MARGIN", 0))
+
+        class Tags:
+            def read(self, image: Image.Image) -> list[eartags.Reading]:
+                return [eartags.Reading("8035", 0.9)]
+
+        self.client = local_client(create_app(self.root / "library", pretrained=False, detector=TileDetector(),
+                                              tag_reader=Tags()))
+        frame = cv2.cvtColor(np.array(Image.open(BytesIO(photo(1)))), cv2.COLOR_RGB2BGR)
+        writer = cv2.VideoWriter(str(self.root / "cow.avi"), cv2.VideoWriter_fourcc(*"MJPG"), 4, (96, 96))
+        for _ in range(12):
+            writer.write(frame)
+        writer.release()
+        stream = events(self.client.post("/api/census", data={"model_id": model["id"]}, files=[
+            ("files", ("cow.avi", (self.root / "cow.avi").read_bytes(), "video/x-msvideo"))]))
+        [cow] = [event for event in stream if event["type"] == "cow"]
+        self.assertEqual((cow["action"], cow["added"], cow["reason"]),
+                         ("queued", 0, "la boucle dit 8035 · Bella, la robe dit 8034 · Daisy"))
 
     def test_each_detected_cow_is_framed_tracked_and_recognized_on_its_own(self):
         self.cow("Daisy", [1])
@@ -794,6 +973,29 @@ class EvaluationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             herd_report(cows, vectors, groups, queries=np.zeros(4, dtype=bool))
 
+    def test_only_photos_surely_of_other_days_count_as_cross_day_evidence(self):
+        days = np.array(["2026-12-01", "2026-12-01", "2026-12-02", "2026-12-02", "2026-12-03"])
+        known = np.array([True, False, True, False, False])
+        apart = evaluation.different_days(days, known)
+        pairs = {(a, b) for a in range(5) for b in range(a + 1, 5) if apart[a, b]}
+        # Two known days, or an estimate (the latest it can be) before a known day. Not two estimates.
+        self.assertEqual(pairs, {(0, 2), (1, 2)})
+        self.assertTrue((apart == apart.T).all())
+        self.assertEqual(evaluation.distinct_days(list(zip(days.tolist(), known.tolist()))), 2)
+        self.assertEqual(evaluation.distinct_days([("2026-12-01", False), ("2026-12-02", True)]), 2)
+        self.assertEqual(evaluation.distinct_days([("2026-12-01", False), ("2026-12-02", False)]), 1)
+        self.assertEqual(evaluation.distinct_days([]), 0)
+
+    def test_same_day_photos_of_other_cows_still_count_against_a_match(self):
+        # Daisy on two days (0.6 alike), a same-day twin of her first photo, and Bella close to it that same day.
+        vectors = np.array([[1, 0], [0.999, 0.045], [0.6, 0.8], [0.9, -0.436]], dtype=np.float32)
+        reports = evaluation.day_reports(
+            np.array([1, 1, 1, 2]), vectors, np.array(["#1", "#2", "#3", "#4"]), np.array([True, False, False, False]),
+            np.array(["2026-12-01", "2026-12-01", "2026-12-02", "2026-12-01"]), np.ones(4, dtype=bool))
+        other, same = reports["other_day"], reports["same_day"]
+        self.assertEqual((other["genuine"], other["impostor"], other["rank1"]), ([0.6], [0.9], 0.0))
+        self.assertEqual((same["genuine"], same["impostor"], same["rank1"]), ([0.999], [0.9], 1.0))
+
     def test_cows_seen_only_in_the_query_clip_leave_no_impossible_score(self):
         # Three cows filmed together in one clip, and one more photo of the first cow.
         vectors = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [0.8, 0.6, 0]], dtype=np.float32)
@@ -859,6 +1061,29 @@ class EvaluationTests(unittest.TestCase):
 
 
 class MediaTests(unittest.TestCase):
+    def test_the_capture_day_comes_from_the_operator_then_the_file_then_the_browser_then_the_upload(self):
+        def day(*args, **kwargs) -> tuple:
+            return tuple(capture_day(*args, **kwargs).values())
+
+        today = datetime.now(UTC).date()
+        dated, bare = shot(1, "2026-11-01"), shot(1)
+        self.assertEqual(day(dated, ".jpg", filmed_on=date(2026, 10, 1), hint="2026-11-03"), ("2026-10-01", True))
+        self.assertEqual(day(dated, ".JPG", hint="2026-11-03"), ("2026-11-01", True))
+        self.assertEqual(day(bare, ".jpg", hint="2026-11-03"), ("2026-11-03", True))
+        self.assertEqual(day(bare, ".jpg", hint="~2026-11-03"), ("2026-11-03", False))
+        for hint in ("", "~", "soon", "2099-01-01", "1970-01-01"):
+            self.assertEqual(day(bare, ".jpg", hint=hint), (today.isoformat(), False))
+        self.assertEqual(day(b"broken", ".jpg"), (today.isoformat(), False))
+
+        # A clip: its header sits after the pictures. An iPhone's local date wins over the UTC one.
+        box = lambda kind, body: struct.pack(">I4s", len(body) + 8, kind) + body
+        filmed = int((datetime(2026, 11, 2, 12, tzinfo=UTC) - datetime(1904, 1, 1, tzinfo=UTC)).total_seconds())
+        header = box(b"mvhd", struct.pack(">III", 0, filmed, filmed))
+        apple = b"com.apple.quicktime.creationdate" + b"2026-11-03T00:10:00+0100"
+        self.assertEqual(day(box(b"mdat", bytes(50)) + box(b"moov", header), ".mov"), ("2026-11-02", True))
+        self.assertEqual(day(box(b"moov", header + apple), ".mov"), ("2026-11-03", True))
+        self.assertEqual(day(box(b"moov", box(b"mvhd", bytes(12))), ".mp4", hint="~2026-11-05"), ("2026-11-05", False))
+
     def test_clips_keep_the_sharpest_frame_of_each_evenly_spaced_slice(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "blur.avi"
@@ -1016,6 +1241,15 @@ class LoginTests(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
         self.assertIn('data-wake="https://wake.example/?a=1&amp;b=2"', page.text)
         self.assertIn('data-wake=""', self.client.get("/offline").text)
+
+    def test_the_service_worker_keeps_the_whole_app(self):
+        web = Path(server.__file__).parent / "web"
+        shell = (web / "sw.js").read_text(encoding="utf-8").split("const SHELL = [")[1].split("];")[0]
+        kept = {line for line in shell.replace(",", "\n").replace('"', "").split() if line.startswith("/")}
+        needed = {f"/js/{path.name}" for path in (web / "js").glob("*.js")} | {"/styles.css"}
+        self.assertEqual(needed - kept, set())
+        for path in kept:
+            self.assertTrue((web / (path[1:] or "index.html")).is_file(), path)
 
 
 if __name__ == "__main__":

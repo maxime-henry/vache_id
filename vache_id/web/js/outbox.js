@@ -1,6 +1,6 @@
 // Answers given on the phone that recognized a cow by itself: her views go to the server (POST /api/confirmations),
 // or wait here (IndexedDB) while the server is off or out of reach, until flush() sends them (see app.js).
-import { failure, refresh, store, toast } from "./core.js";
+import { failure, localDay, refresh, store, toast } from "./core.js";
 
 const DATABASE = "vache-id";
 const OUTBOX = "outbox";
@@ -31,11 +31,13 @@ export async function count() {
   store.emit();
 }
 
-async function post({ cow_id, number, source, crops }) {
+// `taken` is the day she was filmed (core.js dayOf); answers kept before it was recorded were given that day at the latest.
+async function post({ cow_id, number, source, crops, taken, created }) {
   const form = new FormData();
   if (cow_id != null) form.append("cow_id", cow_id);
   if (number) form.append("number", number);
   form.append("source", source);
+  form.append("taken", taken ?? `~${localDay(created)}`);
   crops.forEach((crop, index) => form.append("files", crop, `vue-${index + 1}.jpg`));
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);

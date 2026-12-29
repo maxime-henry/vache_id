@@ -68,6 +68,16 @@ def decide(matches: list[dict], threshold: float, margin: float | None = None, v
     return "unsure" if view and seen and view not in seen else "known"
 
 
+def identify(outcome: str, best: int | None, tag: int | None) -> tuple[str | None, int | None]:
+    """What her coat (`outcome` of decide() and its `best` cow) and her ear tag (`tag`, the cow eartags.decide names)
+    say together: ("tag" or "known", the cow), ("disagree", None) when each surely names another cow (a tag read on a
+    neighbour, or the wrong coat: only the operator can tell), or (None, None). Same rule as web/js/core.js."""
+    coat = best if outcome == "known" else None
+    if tag is not None:
+        return ("disagree", None) if coat is not None and coat != tag else ("tag", tag)
+    return ("known", coat) if coat is not None else (None, None)
+
+
 @dataclass(order=True)
 class View:
     score: float
@@ -75,16 +85,18 @@ class View:
     source: str = field(compare=False)
     # Read for the ear tag only: a cut, crowded or doubtful view.
     weak: bool = field(default=False, compare=False)
+    # When it was taken (media.capture_day).
+    taken: dict | None = field(default=None, compare=False)
 
     def open(self) -> Image.Image:
         with Image.open(BytesIO(self.image)) as image:
             return image.convert("RGB")
 
 
-def _view(crop: Image.Image, score: float, source: str, weak: bool = False) -> View:
+def _view(crop: Image.Image, score: float, source: str, weak: bool = False, taken: dict | None = None) -> View:
     with BytesIO() as buffer:
         crop.save(buffer, format="JPEG", quality=95)
-        return View(score, buffer.getvalue(), source, weak)
+        return View(score, buffer.getvalue(), source, weak, taken)
 
 
 def _sharpness(crop: Image.Image) -> float:
@@ -108,7 +120,8 @@ class Views:
         self.weak: dict[int, View] = {}
         self.sharp: dict[int, list[View]] = {}
 
-    def add(self, track: int, crop: Image.Image, score: float, source: str, good: bool) -> None:
+    def add(self, track: int, crop: Image.Image, score: float, source: str, good: bool,
+            taken: dict | None = None) -> None:
         sharpness = _sharpness(crop)
         sharp = self.sharp.setdefault(track, [])
         if len(sharp) < TAG_VIEWS or sharpness > sharp[-1].score:
@@ -121,7 +134,7 @@ class Views:
             return
         kept = self.good.setdefault(track, [])
         if len(kept) < MAX_VIEWS or score > kept[-1].score:
-            kept.append(_view(crop, score, source))
+            kept.append(_view(crop, score, source, taken=taken))
             kept.sort(reverse=True)
             del kept[MAX_VIEWS:]
 
@@ -132,13 +145,13 @@ class Views:
         """Her sharpest views, sharpest first, each with whether it is a good one."""
         return [(view.open(), not view.weak) for view in self.sharp.get(track, [])]
 
-    def encoded(self, track: int) -> list[tuple[bytes, str]]:
+    def encoded(self, track: int) -> list[tuple[bytes, str, dict | None]]:
         """The good views as kept (JPEG), so that a copy saved for later decodes to the same pixels."""
-        return [(view.image, view.source) for view in self.good.get(track, [])]
+        return [(view.image, view.source, view.taken) for view in self.good.get(track, [])]
 
     def cover(self, track: int) -> Image.Image | None:
         view = (self.good.get(track) or [self.weak.get(track)])[0]
         return view.open() if view else None
 
-    def images(self, track: int) -> list[tuple[Image.Image, str]]:
-        return [(view.open(), view.source) for view in self.good.get(track, [])]
+    def images(self, track: int) -> list[tuple[Image.Image, str, dict | None]]:
+        return [(view.open(), view.source, view.taken) for view in self.good.get(track, [])]

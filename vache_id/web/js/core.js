@@ -29,7 +29,7 @@ export async function api(path, { method = "GET", body, form } = {}) {
     method,
     headers: body ? { "Content-Type": "application/json" } : undefined,
     body: body ? JSON.stringify(body) : form,
-  });
+  }).catch(() => { throw Object.assign(new Error("Le serveur ne répond pas. Réessayez quand il sera de nouveau joignable."), { network: true }); });
   if (!response.ok) throw Object.assign(new Error(await failure(response)), { status: response.status });
   // sw.js answers with the latest kept copy, so flagged, when the server is off or out of reach.
   const offline = response.headers.has("X-Vache-Id-Offline");
@@ -48,6 +48,14 @@ export function decide(matches, threshold, margin, view) {
   if (!best || best.score < threshold) return "unknown";
   if (second && best.score - second.score < margin) return "unsure";
   return view && best.views?.length && !best.views.includes(view) ? "unsure" : "known";
+}
+
+// What her coat (`outcome` of decide() and its `best` cow) and her ear tag (`tag`, the cow it names) say together:
+// "tag" or "known" with the cow, "disagree" when each names another cow, else no cow. Same rule as census.py identify().
+export function identify(outcome, best, tag) {
+  const coat = outcome === "known" ? best : null;
+  if (tag != null) return coat != null && coat !== tag ? { how: "disagree", id: null } : { how: "tag", id: tag };
+  return coat != null ? { how: "known", id: coat } : { how: null, id: null };
 }
 
 export const VIEW_NAMES = { head: "de face", flank: "de côté" };
@@ -214,6 +222,8 @@ export const store = {
   offline: false,
   // Answers kept on the phone until the server is back (see outbox.js).
   outbox: 0,
+  // Whether the server itself gave `cows` since the app opened; until then they are the kept copy (see hydrate).
+  confirmed: false,
   listeners: new Set(),
   subscribe(listener) {
     this.listeners.add(listener);
@@ -226,10 +236,39 @@ export const store = {
 
 export const localTools = () => store.status?.local_tools === true && !store.offline;
 
+const pathOf = (key) => (key === "modelOptions" ? "/model-options" : `/${key}`);
+export const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// Unchanged data keeps its identity, so that views only draw again what changed.
+function keep(key, value) {
+  const next = key === "cows" ? value.map(cachedCow) : value;
+  if (!same(store[key], next)) store[key] = next;
+}
+
 export async function refresh(...keys) {
-  const values = await Promise.all(keys.map((key) => api(key === "modelOptions" ? "/model-options" : `/${key}`)));
-  keys.forEach((key, index) => { store[key] = key === "cows" ? values[index].map(cachedCow) : values[index]; });
+  const values = await Promise.all(keys.map((key) => api(pathOf(key))));
+  keys.forEach((key, index) => keep(key, values[index]));
+  if (keys.includes("cows") && !store.offline) store.confirmed = true;
   store.emit();
+}
+
+// The latest answer to a GET that sw.js keeps for offline use, read without waiting for the server; null when none.
+export async function kept(path) {
+  try {
+    const hit = await (await caches.open("vache-id-offline")).match(`/api${path}`);
+    return hit ? await hit.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+// Fill the store with the kept copies, so the app opens on the herd instead of a waiting message. Each view then
+// asks the server as usual.
+export async function hydrate() {
+  await Promise.all(["status", "cows", "modelOptions"].map(async (key) => {
+    const value = await kept(pathOf(key));
+    if (value) keep(key, value);
+  }));
 }
 
 let jobSource;
@@ -251,14 +290,15 @@ export function watchJob(job) {
   };
 }
 
-export function toast(message, kind = "info") {
-  const item = h("div", { class: `toast ${kind}` }, message);
+// `action`, { label, run }, adds a button and leaves the message up long enough to use it.
+export function toast(message, kind = "info", action = null) {
+  const item = h("div", { class: `toast ${kind}` }, message, action && button(action.label, action.run, "plain small"));
   document.getElementById("toasts").append(item);
   requestAnimationFrame(() => item.classList.add("shown"));
   setTimeout(() => {
     item.classList.remove("shown");
     setTimeout(() => item.remove(), 300);
-  }, kind === "error" ? 6000 : 3200);
+  }, action ? 15000 : kind === "error" ? 6000 : 3200);
 }
 
 export function button(label, onClick, kind = "primary", extra = {}) {
@@ -395,6 +435,12 @@ export function progress(value, label, active = true) {
 export const percent = (value) => (value == null ? "—" : `${Math.round(value * 100)}%`);
 export const score = (value) => (value == null ? "—" : value.toFixed(3));
 export const photoUrl = (id, thumbnail = true) => `/api/photos/${id}/image${thumbnail ? "?thumbnail=true" : ""}`;
+// A herd photo's thumbnail, or a dash when there is none (or, offline, when it was never shown before).
+export function thumb(photoId, blank = "herd-thumb") {
+  const none = () => h("span", { class: blank, "aria-hidden": "true" }, "—");
+  return photoId ? h("img", { src: photoUrl(photoId), alt: "", loading: "lazy", decoding: "async",
+    onError: (event) => event.target.replaceWith(none()) }) : none();
+}
 export const cowColor = (id, alpha = 1) => `hsl(${(id * 137.508) % 360} 62% 52% / ${alpha})`;
 export const date = (value) => new Date(value).toLocaleDateString("fr-FR", { day: "numeric", month: "short", year: "numeric" });
 
@@ -412,6 +458,40 @@ export function dropTarget(element, onFiles) {
   });
 }
 
+// The day on this device's calendar, as YYYY-MM-DD.
+export function localDay(time = Date.now()) {
+  const day = new Date(time);
+  return [day.getFullYear(), String(day.getMonth() + 1).padStart(2, "0"), String(day.getDate()).padStart(2, "0")].join("-");
+}
+
+const EXIF_BYTES = 1024 * 1024;
+const shotDays = new WeakMap();
+// Remember the day a file was shot when the file itself does not say it (a camera frame, a converted photo).
+export function stampDay(file, day) {
+  if (day) shotDays.set(file, day);
+  return file;
+}
+
+// The day in a photo's EXIF, written near its start as "2026:12:28 10:00:00"; the earliest one, since an
+// edited photo also carries the day it was edited.
+async function exifDay(file) {
+  try {
+    const text = new TextDecoder("latin1").decode(await file.slice(0, EXIF_BYTES).arrayBuffer());
+    const days = [...text.matchAll(/((?:19|20)\d\d):([01]\d):([0-3]\d) [0-2]\d:[0-5]\d:[0-5]\d/g)]
+      .map(([, year, month, day]) => `${year}-${month}-${day}`).sort();
+    return days[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+// When a file was taken, for the server (media.capture_day, which reads the file's own metadata first): a day this
+// device is sure of, or "~" and the file's date, an estimate.
+export async function dayOf(file) {
+  const sure = shotDays.get(file) ?? (/^video\//.test(file.type) || /\.(mp4|mov|m4v|avi)$/i.test(file.name) ? null : await exifDay(file));
+  return sure ?? `~${localDay(file.lastModified)}`;
+}
+
 // A HEIC photo (iPhone) as a JPEG, through the browser's own decoder (Safari has one; others refuse).
 async function jpeg(file) {
   const url = URL.createObjectURL(file);
@@ -424,7 +504,9 @@ async function jpeg(file) {
     canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
     const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
     if (!blob) throw new Error("conversion impossible");
-    return new File([blob], file.name.replace(HEIC, ".jpg"), { type: "image/jpeg", lastModified: file.lastModified });
+    // The canvas drops the photo's metadata: keep its day aside.
+    return stampDay(new File([blob], file.name.replace(HEIC, ".jpg"), { type: "image/jpeg", lastModified: file.lastModified }),
+      await exifDay(file));
   } finally {
     URL.revokeObjectURL(url);
   }

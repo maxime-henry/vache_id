@@ -202,6 +202,10 @@ class TagReader:
             self._sessions = finder, reader
             return True
 
+    def available(self) -> bool:
+        """Whether tags can be read now (the models are downloaded on first use)."""
+        return self._load()
+
     def read(self, image: Image.Image) -> list[Reading]:
         """The numbers read in a cow's crop, most confident first."""
         if not self._load():
@@ -280,6 +284,17 @@ def decide(views: list[list[Reading]], herd: dict[str, int], good: list[bool] | 
         "reads": [{"view": view, "number": reading.number, "score": reading.score, "good": trusted}
                   for view, (readings, trusted) in enumerate(zip(views, good)) for reading in readings],
     }
+
+
+def grouped(reads: list[dict]) -> tuple[list[list[Reading]], list[bool]]:
+    """The "reads" decide() returned, or those of several calls, back as its (views, good) arguments."""
+    views: dict[str, list[Reading]] = {}
+    good: dict[str, bool] = {}
+    for read in reads:
+        key = str(read["view"])
+        views.setdefault(key, []).append(Reading(read["number"], read["score"]))
+        good[key] = read.get("good", True)
+    return list(views.values()), list(good.values())
 
 
 def read_cow(reader: "TagReader | None", images: list[tuple[Image.Image, bool]], herd: dict[str, int]) -> dict:

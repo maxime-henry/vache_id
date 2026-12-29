@@ -1,8 +1,8 @@
 import { fingerprint, scatter } from "./charts.js";
 import { milkStatus } from "./cow-profile.js";
 import {
-  DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, VIEW_NAMES, api, busy, button, cowColor, cowLabel, date,
-  decide as rule, dropTarget, empty, filePicker, h, localTools, percent, progress, refresh, reveal,
+  DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, VIEW_NAMES, api, busy, button, cowColor, cowLabel, date, dayOf,
+  decide as rule, dropTarget, empty, filePicker, h, identify, localTools, percent, progress, refresh, reveal,
   score, segmented, store, tip, toast, ndjson, photoUrl, put, waiting } from "./core.js";
 import { COMPUTE_KEY, DEVICE_LABEL, HERE, openLocal, preferredCompute } from "./ondevice.js";
 import { confirm, forget } from "./outbox.js";
@@ -127,21 +127,25 @@ export default function photoView(root, modelParam) {
     if (!state.modelId) return toast("Ajoutez d'abord un modèle.", "error");
     pause();
     const video = isVideo(file);
-    const device = !video && (store.offline || state.compute === "device");
     const run = state.run = {
       file, frames: [], tracks: new Map(), track: null, gallery: null, indexing: null,
-      selected: 0, follow: true, complete: false, error: null, device, step: null, kept: null,
+      selected: 0, follow: true, complete: false, error: null, device: !video && state.compute === "device", step: null, kept: null,
       // The server keeps each cow's good views under `capture`; `tags` holds what her ear tag said; `saved` maps
       // tracks to the answers given, `correcting` the named cows the operator says are someone else.
       capture: null, tags: new Map(), saved: new Map(), correcting: new Set(), skipped: new Set(),
     };
     renderResults();
     try {
-      if (device) return await analyzePhoto(run);
+      // Whether the server is there decides where the photo goes.
+      if (!run.device) await ready;
+      if (run !== state.run) return;
+      run.device ||= !video && store.offline;
+      if (run.device) return await analyzePhoto(run);
       if (store.offline) throw new Error("L’analyse des vidéos nécessite le serveur. Choisissez une photo pour identifier une vache hors ligne.");
       const form = new FormData();
       form.append("file", file);
       form.append("model_id", state.modelId);
+      form.append("taken", await dayOf(file));
       for await (const event of ndjson("/recognize", form)) {
         if (run !== state.run) return;
         if (event.type === "model") {
@@ -230,7 +234,7 @@ export default function photoView(root, modelParam) {
         slots.tracks,
         h("div", { class: "row between" }, slots.frameLabel, slots.play),
         slots.film),
-      h("section", { class: "card" }, cardHead("Décision", "Le score d'une vache du troupeau est la moyenne de ses deux photos les plus ressemblantes. La vache au meilleur score est nommée si ce score atteint le threshold, devance la deuxième d'au moins la marge, et si le troupeau l'a déjà vue sous cet angle (de face ou de côté) ; sinon l'application vous demande qui c'est. Une boucle lue sur plusieurs vues nomme la vache. Pour une vidéo, les embeddings de la vache suivie sont moyennés au fil de la lecture, en ignorant les vues médiocres (vache coupée par le bord, trop petite ou mal détectée) : la décision « Final » combine toutes les bonnes vues."), slots.decision));
+      h("section", { class: "card" }, cardHead("Décision", "Le score d'une vache du troupeau est la moyenne de ses deux photos les plus ressemblantes. La vache au meilleur score est nommée si ce score atteint le threshold, devance la deuxième d'au moins la marge, et si le troupeau l'a déjà vue sous cet angle (de face ou de côté) ; sinon l'application vous demande qui c'est. Une boucle lue sur plusieurs vues nomme la vache, sauf si sa robe désigne sûrement une autre : l'application vous demande alors. Pour une vidéo, les embeddings de la vache suivie sont moyennés au fil de la lecture, en ignorant les vues médiocres (vache coupée par le bord, trop petite ou mal détectée) : la décision « Final » combine toutes les bonnes vues."), slots.decision));
     // The scores, fingerprints and embedding map are for the PC running Vache ID.
     if (!localTools()) {
       put(results, overview);
@@ -412,21 +416,28 @@ export default function photoView(root, modelParam) {
     return rule(cow.matches, state.threshold, state.margin, cow.view);
   }
 
+  // Her ear tag and her coat together. Two herd tags read on her settle nothing either.
+  function identity(cow) {
+    const tags = state.run?.tags.get(cow.track);
+    if (tags?.conflict) return { how: "disagree", id: null };
+    return identify(decide(cow), cow.matches[0]?.cow_id, tags?.cow_id);
+  }
+
   // The herd cow named for a followed cow: by her ear tag read on several views, else by her coat when sure.
   function named(cow) {
-    const tagged = state.run?.tags.get(cow.track)?.cow_id;
-    const id = tagged ?? (decide(cow) === "known" ? cow.matches[0].cow_id : null);
+    const { how, id } = identity(cow);
     if (id == null) return null;
     const known = store.cows.find((item) => item.id === id);
     return { id, label: known ? cowLabel(known) : cow.matches.find((match) => match.cow_id === id)?.name ?? "?",
-      cow: known, byTag: tagged != null };
+      cow: known, byTag: how === "tag" };
   }
 
   function verdict(cow) {
     const answer = state.run?.saved.get(cow.track);
     if (answer?.cow) return cowLabel(answer.cow);
     const found = named(cow);
-    return found ? found.label : decide(cow) === "unsure" ? "Incertaine" : "Inconnue";
+    if (found) return found.label;
+    return identity(cow).how === "disagree" ? "À confirmer" : decide(cow) === "unsure" ? "Incertaine" : "Inconnue";
   }
 
   function renderSelected() {
@@ -613,7 +624,11 @@ export default function photoView(root, modelParam) {
     const stage = run.frames.length === 1 && final ? "Photo unique" : final ? `Final · ${images} combinées` : `${images} · image ${frame.index} sur ${run.frames.length}${run.complete ? "" : "+"}`;
     const lead = best && second ? best.score - second.score : null;
     let reason;
-    if (!best) reason = "Le troupeau n'a aucune photo à comparer pour ce modèle.";
+    const disagree = identity(cow).how === "disagree";
+    if (disagree) {
+      reason = tags.conflict ? `Plusieurs boucles ont été lues sur elle (${tags.conflict.join(" et ")}) : dites qui c'est.`
+        : `Sa boucle dit ${cowLabel(store.cows.find((item) => item.id === tags.cow_id) ?? { label: "une autre vache" })}, sa robe dit ${best.name} : dites qui c'est.`;
+    } else if (!best) reason = "Le troupeau n'a aucune photo à comparer pour ce modèle.";
     else if (found?.byTag) reason = `Sa boucle ${found.cow?.number ?? ""} a été lue sur plusieurs vues.`;
     else if (outcome === "known") reason = `${best.name} obtient ${score(best.score)}, soit ${(best.score - state.threshold).toFixed(3)} au-dessus du threshold.${second ? ` La suivante, ${second.name}, a un score inférieur de ${lead.toFixed(3)}.` : ""}`;
     else if (outcome === "unsure" && lead != null && lead < state.margin) reason = `${best.name} (${score(best.score)}) et ${second.name} sont trop proches (${lead.toFixed(3)} d'écart) pour choisir : dites laquelle c'est.`;
@@ -622,7 +637,7 @@ export default function photoView(root, modelParam) {
     const set = cow.frames - cow.good_frames;
     put(slots.decision,
       h("span", { class: "eyebrow" }, run.tracks.size > 1 ? `Vache ${cow.track} · ${stage}` : stage),
-      h("div", { class: `verdict ${found ? "known" : "unknown"}` }, found ? found.label : outcome === "unsure" ? "Incertaine" : "Vache inconnue"),
+      h("div", { class: `verdict ${found ? "known" : "unknown"}` }, found ? found.label : disagree ? "À confirmer" : outcome === "unsure" ? "Incertaine" : "Vache inconnue"),
       tags && !found?.byTag ? tagChip(tags) : null,
       found?.cow ? h("div", { class: "row verdict-meta" }, milkStatus(found.cow, { large: true }),
         h("a", { href: `#/herd/${found.id}` }, "Fiche")) : null,
@@ -679,7 +694,7 @@ export default function photoView(root, modelParam) {
     const run = state.run;
     if (run.device) {
       const sent = await confirm({ cow_id: choice.cow_id, number: choice.number, source: run.file.name || "photo.jpg",
-        crops: [cow.crop] });
+        crops: [cow.crop], taken: await dayOf(run.file) });
       run.saved.set(cow.track, sent.kept ? { kept: sent.kept, label: choiceLabel(choice) } : sent.result);
     } else {
       run.saved.set(cow.track, await api(`/captures/${run.capture}/save`, { method: "POST", body: { track: cow.track, ...choice } }));
@@ -731,18 +746,25 @@ export default function photoView(root, modelParam) {
     }
   }
 
+  // The kept copies are enough to choose a photo; the server's answer then only updates what changed.
+  const early = store.modelOptions.length > 0;
   const ready = refresh("modelOptions", "cows", "status").then(() => {
-    render();
+    if (early && model()) renderToolbar();
+    else render();
     return true;
   }).catch((error) => {
     toast(error.message, "error");
     return false;
   })
     .finally(() => initial.remove());
+  if (early) {
+    initial.remove();
+    render();
+  }
   return {
     pause,
     async capture(file, modelId, compute) {
-      if (!await ready || !root.isConnected) return;
+      if ((!early && !await ready) || !root.isConnected) return;
       if (!store.modelOptions.some((item) => item.id === modelId)) throw new Error("Le modèle utilisé en direct n’est plus disponible.");
       state.compute = compute;
       choose(modelId);

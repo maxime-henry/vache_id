@@ -1,8 +1,9 @@
 import {
-  DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, busy, button, buzz, cowColor, date, decide, empty, h, ndjson, photoUrl,
-  localTools, progress, put, refresh, reveal, score, segmented, store, tip, toast, waiting } from "./core.js";
-import { COMPUTE_KEY, DEVICE_LABEL, HERE, openLocal, preferredCompute, release } from "./ondevice.js";
+  DEFAULT_MARGIN, FALLBACK_THRESHOLD, TOUCH, api, busy, button, buzz, cowColor, cowLabel, date, decide, empty, h, identify,
+  localDay, localTools, ndjson, photoUrl, progress, put, refresh, reveal, score, segmented, stampDay, store, tip, toast, waiting } from "./core.js";
+import { COMPUTE_KEY, DEVICE_LABEL, HERE, cropCow, openLocal, preferredCompute, release } from "./ondevice.js";
 import { activeMilkExclusions, milkStatus } from "./cow-profile.js";
+import { tagChip } from "./question.js";
 
 // Frames are shrunk before upload: plenty for the detector, light on Wi-Fi.
 const MAX_SIDE = 720;
@@ -17,6 +18,17 @@ const LISTED = 12;
 // and "keep filming" until a cow not yet named has this many good views.
 const MISSED_FRAMES = 3;
 const STEADY_FRAMES = 5;
+// Her coat names a cow (and says her milk is fine) only once this many good views agree: one frame can mislead.
+const NAMED_FRAMES = 3;
+// Ear tags are read by the server, aside from the live loop: one crop at a time, this many per cow at most, a moment
+// apart so they differ, and only frames about as sharp as her sharpest so far. A server that does not answer is left
+// alone for a while: coats are recognized without it.
+const TAG_CROPS = 8;
+const TAG_INTERVAL = 700;
+const TAG_SHARPNESS = 0.7;
+const TAG_SIDE = 240;
+const TAG_TIMEOUT = 20000;
+const TAG_PAUSE = 30000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -41,11 +53,16 @@ export default function liveView(root, modelParam, onCapture) {
     compute: preferredCompute(), local: null,
     // Cows already announced by a buzz.
     buzzed: new Set(),
+    // What the ear tag of each followed cow said: track -> { sent, at, sharpest, done, result }.
+    tags: new Map(), reading: null, readAfter: 0,
   };
   const video = h("video", { playsInline: true, muted: true, autoplay: true, onLoadeddata: () => renderControls() });
   video.setAttribute("playsinline", "");
   video.setAttribute("muted", "");
   const canvas = document.createElement("canvas");
+  // The full-size picture of the frame the server is analyzing.
+  const full = document.createElement("canvas");
+  const small = document.createElement("canvas");
   const boxes = h("div", { class: "live-boxes" });
   const boxNodes = new Map();
   const badge = h("div", { class: "live-badge" });
@@ -78,10 +95,27 @@ export default function liveView(root, modelParam, onCapture) {
   const threshold = () => model()?.threshold ?? FALLBACK_THRESHOLD;
   const outcome = (cow) => decide(cow.matches, threshold(), DEFAULT_MARGIN, cow.view);
 
+  const cowName = (id, cow) => {
+    const known = store.cows.find((item) => item.id === id);
+    return known ? cowLabel(known) : cow.matches.find((match) => match.cow_id === id)?.name ?? state.tags.get(cow.track)?.result?.name ?? "?";
+  };
+
+  // Who a followed cow is, from her coat and her ear tag: { state, id }, with an id only when "known". "disagree":
+  // they name different cows, or two herd tags were read on her; "steadying": her coat is known, on too few views yet.
+  function identity(cow) {
+    const coat = outcome(cow);
+    const tags = state.tags.get(cow.track)?.result;
+    if (tags?.conflict) return { state: "disagree", id: null };
+    const { how, id } = identify(coat, cow.matches[0]?.cow_id, tags?.cow_id);
+    if (how === "disagree") return { state: how, id };
+    if (how === "known" && cow.good_frames < NAMED_FRAMES) return { state: "steadying", id: null };
+    return how ? { state: "known", id } : { state: coat, id: null };
+  }
+
   function label(cow) {
-    const result = outcome(cow);
-    if (result === "known") return cow.matches[0].name;
-    return result === "unsure" ? `Incertaine · ${cow.matches[0].name} ?` : "Inconnue";
+    const who = identity(cow);
+    if (who.state === "known") return cowName(who.id, cow);
+    return { disagree: "À confirmer", steadying: "Reconnaissance…", unsure: `Incertaine · ${cow.matches[0]?.name} ?` }[who.state] ?? "Inconnue";
   }
 
   function flipIcon() {
@@ -95,8 +129,8 @@ export default function liveView(root, modelParam, onCapture) {
   function computeField() {
     return h("div", { class: "field" },
       h("span", { class: "field-label" }, "Calcul",
-        tip(`Sur ${HERE} : la détection, les embeddings, le suivi et la reconnaissance tournent ici même (la détection sur le CPU, les embeddings sur WebGPU si disponible), sans rien envoyer pendant le direct. `,
-          "Le serveur ne fournit que le modèle et les embeddings du troupeau ; le modèle (environ 40 à 90 Mo) est téléchargé une seule fois puis gardé en cache. ",
+        tip(`Sur ${HERE} : la détection, les embeddings, le suivi et la reconnaissance tournent ici même (la détection sur le CPU, les embeddings sur WebGPU si disponible). Quand votre serveur répond, quelques recadrages nets de chaque vache (${TAG_CROPS} au plus) lui sont envoyés pour lire sa boucle ; sans lui, la robe suffit. `,
+          "Le serveur fournit aussi le modèle et les embeddings du troupeau ; le modèle (environ 40 à 90 Mo) est téléchargé une seule fois puis gardé en cache. ",
           "Sur le serveur : chaque image est envoyée à l'ordinateur, qui l'analyse. Si le calcul local échoue, le direct bascule tout seul sur le serveur.")),
       segmented([{ value: "device", label: DEVICE_LABEL }, { value: "server", label: "Serveur" }],
         state.compute, (value) => {
@@ -201,7 +235,7 @@ export default function liveView(root, modelParam, onCapture) {
       }
       const [x1, y1, x2, y2] = cow.box;
       Object.assign(node.style, { left: `${x1 * 100}%`, top: `${y1 * 100}%`, width: `${(x2 - x1) * 100}%`, height: `${(y2 - y1) * 100}%` });
-      node.classList.toggle("known", outcome(cow) === "known");
+      node.classList.toggle("known", identity(cow).state === "known");
       node.firstChild.textContent = `${label(cow)} · ${score(cow.matches[0]?.score)}`;
     }
     for (const [track, node] of boxNodes) {
@@ -222,12 +256,14 @@ export default function liveView(root, modelParam, onCapture) {
       rows.map(({ cow }) => {
         const visible = state.visible.has(cow.track);
         const best = cow.matches[0];
-        const result = outcome(cow);
-        const known = result === "known" ? store.cows.find((item) => item.id === best.cow_id) : null;
-        return h("div", { class: `live-cow ${result}${visible ? "" : " away"}` },
+        const who = identity(cow);
+        const known = who.id != null ? store.cows.find((item) => item.id === who.id) : null;
+        const shown = who.id != null && who.id !== best?.cow_id
+          ? cow.matches.find((match) => match.cow_id === who.id)?.photo_id ?? known?.cover_id : best?.photo_id;
+        return h("div", { class: `live-cow ${who.state}${visible ? "" : " away"}` },
           h("i", { style: { background: cowColor(cow.track) } }),
           // Offline, a thumbnail never shown before is not on the phone.
-          best ? h("img", { src: photoUrl(best.photo_id), alt: "", onError: (event) => event.target.replaceWith(h("span", { class: "live-thumb" })) })
+          shown ? h("img", { src: photoUrl(shown), alt: "", onError: (event) => event.target.replaceWith(h("span", { class: "live-thumb" })) })
             : h("span", { class: "live-thumb" }),
           h("div", { class: "live-cow-body" },
             h("strong", {}, label(cow)),
@@ -238,41 +274,49 @@ export default function liveView(root, modelParam, onCapture) {
       }));
   }
 
-  // The cow in front of the camera: a named one first (the biggest), else the biggest cow in view. A named cow
-  // buzzes once (longer when her milk must stay out of the tank).
+  // The cow in front of the camera is the biggest in view, recognized or not: "Lait OK" for a named neighbour must
+  // never be read as the answer for her. A named cow buzzes once (longer when her milk must stay out of the tank).
   function renderAnswer(cows) {
     const area = ({ box }) => (box[2] - box[0]) * (box[3] - box[1]);
     const main = cows.filter((cow) => cow.detected || store.status?.detection === false)
-      .sort((a, b) => Number(outcome(b) === "known") - Number(outcome(a) === "known") || area(b) - area(a))[0];
+      .sort((a, b) => area(b) - area(a))[0];
     answer.hidden = !main;
     if (!main) return;
-    const result = outcome(main);
+    const who = identity(main);
     const best = main.matches[0];
-    if (result !== "known") {
+    const tags = state.tags.get(main.track)?.result;
+    if (who.state !== "known") {
       answer.className = "barn-answer";
+      const [title, detail, text] = {
+        steadying: ["Reconnaissance…", null, `Restez sur elle : ${main.good_frames} ${main.good_frames === 1 ? "bonne vue" : "bonnes vues"} sur ${NAMED_FRAMES}.`],
+        disagree: ["À confirmer", null, tags?.conflict ? "Deux boucles différentes ont été lues sur elle : vérifiez son numéro."
+          : `Sa boucle dit ${cowName(tags?.cow_id, main)}, sa robe dit ${best?.name} : vérifiez son numéro.`],
+        unsure: ["À confirmer", `${best?.name} ?`],
+      }[who.state] ?? ["Inconnue", null];
       return put(answer,
-        h("div", { class: "barn-name" }, h("strong", {}, result === "unsure" ? "À confirmer" : "Inconnue"),
-          result === "unsure" ? h("span", {}, `${best.name} ?`) : null),
-        h("p", { class: "caption" }, "Prenez une photo pour dire qui c'est : elle sera mieux reconnue ensuite."));
+        h("div", { class: "barn-name" }, h("strong", {}, title), detail ? h("span", {}, detail) : null),
+        tagChip(tags),
+        h("p", { class: "caption" }, text ?? "Prenez une photo pour dire qui c'est : elle sera mieux reconnue ensuite."));
     }
-    const cow = store.cows.find((item) => item.id === best.cow_id);
+    const cow = store.cows.find((item) => item.id === who.id);
     const alert = Boolean(cow && activeMilkExclusions(cow).length);
-    if (!state.buzzed.has(main.track)) {
-      state.buzzed.add(main.track);
+    const announced = `${main.track}:${who.id}`;
+    if (!state.buzzed.has(announced)) {
+      state.buzzed.add(announced);
       buzz(alert);
     }
     answer.className = `barn-answer known${alert ? " alert" : ""}`;
     put(answer,
-      h("div", { class: "barn-name" }, h("strong", {}, cow?.number ?? best.name), cow?.name ? h("span", {}, cow.name) : null),
+      h("div", { class: "barn-name" }, h("strong", {}, cow?.number ?? cowName(who.id, main)), cow?.name ? h("span", {}, cow.name) : null),
       cow ? milkStatus(cow, { large: true }) : null,
-      h("a", { class: "barn-link", href: `#/herd/${best.cow_id}` }, "Fiche ›"));
+      h("a", { class: "barn-link", href: `#/herd/${who.id}` }, "Fiche ›"));
   }
 
   // What to do so the cows in view can be recognized: the weaknesses come from detection.weakness() (or ondevice.js).
   function advice(cows) {
     if (!cows.length) return state.missed >= MISSED_FRAMES ? "Aucune vache repérée : approchez-vous et cadrez une vache entière." : null;
     if (cows.some((cow) => !cow.weakness)) {
-      const waiting = cows.filter((cow) => !cow.weakness && outcome(cow) !== "known" && cow.good_frames < STEADY_FRAMES);
+      const waiting = cows.filter((cow) => !cow.weakness && identity(cow).state !== "known" && cow.good_frames < STEADY_FRAMES);
       return waiting.length ? "Restez sur la vache quelques secondes : sa reconnaissance se précise." : null;
     }
     const flaws = new Set(cows.map((cow) => cow.weakness));
@@ -293,7 +337,85 @@ export default function liveView(root, modelParam, onCapture) {
     hint.textContent = advice(result.cows) ?? "";
   }
 
+  // How sharp a cow is in the picture (variance of the Laplacian on a small grey copy, as census._sharpness).
+  function sharpness(picture, [x1, y1, x2, y2]) {
+    const width = (x2 - x1) * picture.width, height = (y2 - y1) * picture.height;
+    const scale = Math.min(1, TAG_SIDE / Math.max(width, height, 1));
+    const w = small.width = Math.max(3, Math.round(width * scale)), hgt = small.height = Math.max(3, Math.round(height * scale));
+    const context = small.getContext("2d", { willReadFrequently: true });
+    context.drawImage(picture, x1 * picture.width, y1 * picture.height, width, height, 0, 0, w, hgt);
+    const { data } = context.getImageData(0, 0, w, hgt);
+    const grey = new Float32Array(w * hgt);
+    for (let i = 0; i < grey.length; i += 1) grey[i] = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+    let sum = 0, squares = 0, count = 0;
+    for (let y = 1; y < hgt - 1; y += 1) {
+      for (let x = 1, i = y * w + 1; x < w - 1; x += 1, i += 1) {
+        const value = grey[i - 1] + grey[i + 1] + grey[i - w] + grey[i + w] - 4 * grey[i];
+        sum += value;
+        squares += value * value;
+        count += 1;
+      }
+    }
+    return squares / count - (sum / count) ** 2;
+  }
+
+  // Hand the ear tag of the biggest cow still unread to the server, without waiting: the loop goes on meanwhile.
+  function readTag(cows, picture) {
+    const now = Date.now();
+    if (state.reading || store.offline || now < state.readAfter || !picture?.width) return;
+    const area = ({ box }) => (box[2] - box[0]) * (box[3] - box[1]);
+    const cow = cows.filter((item) => !item.weakness && (item.detected || store.status?.detection === false))
+      .filter(({ track }) => {
+        const entry = state.tags.get(track);
+        return !entry || (!entry.done && entry.sent < TAG_CROPS && now - entry.at >= TAG_INTERVAL);
+      }).sort((a, b) => area(b) - area(a))[0];
+    if (!cow) return;
+    const entry = state.tags.get(cow.track) ?? { sent: 0, at: 0, sharpest: 0, done: false, result: null };
+    state.tags.set(cow.track, entry);
+    const sharp = sharpness(picture, cow.box);
+    if (sharp < TAG_SHARPNESS * entry.sharpest) {
+      // Forget slowly: after a move, no frame may be as sharp again.
+      entry.sharpest *= 0.97;
+      return;
+    }
+    entry.sharpest = Math.max(entry.sharpest, sharp);
+    entry.at = now;
+    const crop = cropCow(picture, cow.box, cows.map((item) => item.box), picture.width, picture.height);
+    const controller = state.reading = new AbortController();
+    sendTag(entry, crop, controller).catch(() => {
+      if (!controller.signal.aborted || controller.signal.reason === "timeout") state.readAfter = Date.now() + TAG_PAUSE;
+    }).finally(() => { if (state.reading === controller) state.reading = null; });
+  }
+
+  async function sendTag(entry, pending, controller) {
+    const crop = await pending;
+    if (!crop || controller.signal.aborted) return;
+    const form = new FormData();
+    form.append("file", crop, "vache.jpg");
+    form.append("reads", JSON.stringify(entry.result?.reads ?? []));
+    form.append("view", entry.sent);
+    const timer = setTimeout(() => controller.abort("timeout"), TAG_TIMEOUT);
+    try {
+      // Not api(): a lost session or server must not take the page away from the camera.
+      const response = await fetch("/api/tags/read", { method: "POST", body: form, signal: controller.signal });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      entry.result = await response.json();
+      entry.sent += 1;
+      entry.done = entry.result.cow_id != null || Boolean(entry.result.conflict);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function stopReading() {
+    state.reading?.abort("stopped");
+    state.reading = null;
+    state.readAfter = 0;
+  }
+
   function clearTracks() {
+    stopReading();
+    state.tags.clear();
     state.tracks.clear();
     state.visible.clear();
     state.buzzed.clear();
@@ -304,20 +426,25 @@ export default function liveView(root, modelParam, onCapture) {
     renderList();
   }
 
-  function grab(target = canvas, maxSide = MAX_SIDE) {
-    const scale = Math.min(1, maxSide / Math.max(video.videoWidth, video.videoHeight));
-    target.width = Math.round(video.videoWidth * scale);
-    target.height = Math.round(video.videoHeight * scale);
-    target.getContext("2d").drawImage(video, 0, 0, target.width, target.height);
+  function draw(target, source, width, height, maxSide = Infinity) {
+    const scale = Math.min(1, maxSide / Math.max(width, height));
+    target.width = Math.round(width * scale);
+    target.height = Math.round(height * scale);
+    target.getContext("2d").drawImage(source, 0, 0, target.width, target.height);
+  }
+
+  function encode(target) {
     return new Promise((resolve, reject) => target.toBlob(
       (blob) => (blob ? resolve(blob) : reject(new Error("Impossible de lire l'image de la caméra."))), "image/jpeg", QUALITY));
   }
 
   async function capture() {
     const { generation, modelId } = state;
-    const blob = await grab(document.createElement("canvas"), Infinity);
+    const picture = document.createElement("canvas");
+    draw(picture, video, video.videoWidth, video.videoHeight);
+    const blob = await encode(picture);
     if (generation === state.generation) {
-      await onCapture(new File([blob], "capture.jpg", { type: blob.type }), modelId, state.local ? "device" : state.compute);
+      await onCapture(stampDay(new File([blob], "capture.jpg", { type: blob.type }), localDay()), modelId, state.local ? "device" : state.compute);
     }
   }
 
@@ -370,6 +497,10 @@ export default function liveView(root, modelParam, onCapture) {
   // phone is the only option.
   async function connect(generation) {
     state.local = null;
+    // The camera opens on the kept copies; whether the server is there decides where frames go.
+    setBadge(waiting("Connexion…"));
+    await checked;
+    if (generation !== state.generation) return false;
     if (state.compute === "device" || store.offline) {
       try {
         return await openDevice(generation);
@@ -404,7 +535,10 @@ export default function liveView(root, modelParam, onCapture) {
 
   async function analyze(generation) {
     if (state.local) return state.local.frame(video);
-    const blob = await grab();
+    // The full-size picture stays until the answer, to cut the ear tags from the very frame the boxes were found on.
+    draw(full, video, video.videoWidth, video.videoHeight);
+    draw(canvas, full, full.width, full.height, MAX_SIDE);
+    const blob = await encode(canvas);
     if (generation !== state.generation) return null;
     const form = new FormData();
     form.append("file", blob, "frame.jpg");
@@ -429,6 +563,7 @@ export default function liveView(root, modelParam, onCapture) {
         if (last != null) state.rate = state.rate == null ? 1000 / (now - last) : state.rate * 0.7 + (1000 / (now - last)) * 0.3;
         last = now;
         show(result);
+        readTag(result.cows, local ? local.picture : full);
         renderRate();
       } catch (error) {
         if (generation !== state.generation) return;
@@ -496,6 +631,7 @@ export default function liveView(root, modelParam, onCapture) {
     state.wakeLock?.release().catch(() => {});
     state.wakeLock = null;
     closeSession();
+    stopReading();
     state.local = null;
     state.visible.clear();
     answer.hidden = true;
@@ -560,9 +696,14 @@ export default function liveView(root, modelParam, onCapture) {
 
   document.addEventListener("visibilitychange", onVisibility);
   let disposed = false;
-  refresh("modelOptions", "status").then(() => { if (!disposed) render(); })
-    .catch((error) => { if (!disposed) toast(error.message, "error"); })
+  const early = store.modelOptions.length > 0;
+  const checked = refresh("modelOptions", "status").then(() => {
+    if (disposed) return;
+    if (early && model()) renderToolbar();
+    else render();
+  }).catch((error) => { if (!disposed) toast(error.message, "error"); })
     .finally(() => initial.remove());
+  if (early) render();
   refresh("cows").then(() => { if (!disposed) renderList(); })
     .catch((error) => { if (!disposed) toast(error.message, "error"); });
   return () => {

@@ -17,7 +17,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from vache_id.census import FALLBACK_THRESHOLD, MARGIN, decide
+from vache_id.census import FALLBACK_THRESHOLD, MARGIN, decide, view_of
 from vache_id.detection import SERVER_PROPOSALS, Detector, weakness
 from vache_id.engine import Engine, Gallery, default_device
 from vache_id.evaluation import TARGET_FALSE_ACCEPTS, rank_cows, wilson
@@ -37,6 +37,8 @@ class Query:
     crops: list[Image.Image]
     good: list[bool]
     fingerprints: list[str]
+    # The side of her shown, as a followed cow's (tracking.Track.view): she is only named from a side the herd has.
+    view: str
 
 
 def gallery_of(engine: Engine, model_id: str) -> Gallery:
@@ -62,7 +64,10 @@ def load_queries(folder: Path, engine: Engine, names: dict[str, int]) -> tuple[l
             good.append(weakness(main, image.width, image.height) is None)
             prints.append(fingerprint(image))
         cow = path.parent.name
-        queries.append(Query(str(path.relative_to(folder)), cow, names.get(cow.lower()), crops, good, prints))
+        aspects = [crop.width / max(crop.height, 1) for crop in crops]
+        shown = [aspect for aspect, clear in zip(aspects, good) if clear] or aspects
+        queries.append(Query(str(path.relative_to(folder)), cow, names.get(cow.lower()), crops, good, prints,
+                             view_of(float(np.median(shown)), 1.0) if shown else "head"))
     return queries, 1000 * float(np.mean(timings)) if timings else 0.0
 
 
@@ -70,13 +75,14 @@ def ranking(vector: np.ndarray, gallery: Gallery, excluded: np.ndarray) -> list[
     """Every herd cow with her score, best first (as recognition ranks them)."""
     similarities = gallery.vectors @ vector
     similarities[excluded] = -np.inf
-    return [{"cow_id": cow_id, "score": score} for cow_id, score, _ in rank_cows(similarities, gallery.cow_ids)]
+    return [{"cow_id": cow_id, "score": score, "views": gallery.seen_from.get(cow_id, [])}
+            for cow_id, score, _ in rank_cows(similarities, gallery.cow_ids)]
 
 
 def outcomes(rows: list[dict], threshold: float, margin: float) -> dict:
     known = [row for row in rows if row["cow_id"] is not None]
     unknown = [row for row in rows if row["cow_id"] is None]
-    decided = [(row, decide(row["matches"], threshold, margin)) for row in rows]
+    decided = [(row, decide(row["matches"], threshold, margin, row["view"])) for row in rows]
     right = sum(1 for row, outcome in decided if row["cow_id"] is not None and outcome == "known"
                 and row["matches"][0]["cow_id"] == row["cow_id"])
     wrong = sum(1 for row, outcome in decided if row["cow_id"] is not None and outcome == "known"
@@ -98,7 +104,7 @@ def evaluate(model: dict, gallery: Gallery, queries: list[Query], vectors: list[
         # A query image that is also a herd photo is only compared with the other photos, as on the Test page.
         excluded = np.isin(gallery.fingerprints, query.fingerprints)
         overlap += bool(excluded.any())
-        rows.append({"file": query.file, "cow": query.cow, "cow_id": query.cow_id,
+        rows.append({"file": query.file, "cow": query.cow, "cow_id": query.cow_id, "view": query.view,
                      "matches": ranking(vector, gallery, excluded)})
     known = [row for row in rows if row["cow_id"] is not None]
     rank1 = sum(1 for row in known if row["matches"] and row["matches"][0]["cow_id"] == row["cow_id"])
@@ -121,7 +127,7 @@ def evaluate(model: dict, gallery: Gallery, queries: list[Query], vectors: list[
         "strangers_named_ci": wilson(current["strangers_named"], current["unknown"]),
         "threshold_for_target": safe and safe["threshold"],
         "best_threshold": best,
-        "queries": [{"file": row["file"], "cow": row["cow"],
+        "queries": [{"file": row["file"], "cow": row["cow"], "view": row["view"],
                      "best": row["matches"][0] if row["matches"] else None,
                      "lead": round(row["matches"][0]["score"] - row["matches"][1]["score"], 4)
                      if len(row["matches"]) > 1 else None} for row in rows],

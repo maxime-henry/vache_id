@@ -11,6 +11,7 @@ import numpy as np
 from PIL import Image
 
 from vache_id.census import VIEWS, view_of
+from vache_id.evaluation import distinct_days
 from vache_id.media import fingerprint
 
 COW_TABLE = """(
@@ -35,7 +36,10 @@ CREATE TABLE IF NOT EXISTS photos (
     origin TEXT,
     verified INTEGER NOT NULL DEFAULT 0,
     set_aside INTEGER NOT NULL DEFAULT 0,
-    redundant INTEGER NOT NULL DEFAULT 0
+    redundant INTEGER NOT NULL DEFAULT 0,
+    captured_on TEXT,
+    captured_known INTEGER NOT NULL DEFAULT 0,
+    side TEXT
 );
 CREATE TABLE IF NOT EXISTS models (
     id TEXT PRIMARY KEY,
@@ -69,7 +73,10 @@ CREATE TABLE IF NOT EXISTS pending_views (
     pending_id INTEGER NOT NULL REFERENCES pending(id) ON DELETE CASCADE,
     source TEXT NOT NULL,
     width INTEGER NOT NULL,
-    height INTEGER NOT NULL
+    height INTEGER NOT NULL,
+    captured_on TEXT,
+    captured_known INTEGER NOT NULL DEFAULT 0,
+    side TEXT
 );
 """
 UNNAMED = "Sans numéro #"
@@ -81,6 +88,8 @@ CONFIRMED = ("confirmed", "tag")
 LOW_RES = 160
 # Fewer photos than this cannot show both sides and the head.
 FEW_PHOTOS = 3
+# Which flank a view shows, as told by the operator (None: not said).
+SIDES = ("left", "right")
 # Views kept for one cow waiting to be identified.
 PENDING_VIEWS = 12
 NUMBER_LABEL = f"COALESCE(c.number, '{UNNAMED}' || c.id)"
@@ -107,6 +116,18 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+def _cow_size(photo: sqlite3.Row) -> tuple[int, int]:
+    """The width and height of the cow in a photo (of the whole photo when she was not located)."""
+    box = json.loads(photo["box"]) if photo["box"] else None
+    return (box[2] - box[0], box[3] - box[1]) if box else (photo["width"], photo["height"])
+
+
+def _taken(taken: dict | None) -> tuple[str, bool, str | None]:
+    """When a view was taken (see media.capture_day) and the flank it shows; by default the upload day, estimated."""
+    taken = taken or {}
+    return taken.get("captured_on") or _now()[:10], bool(taken.get("captured_known")), taken.get("side")
+
+
 def _clean_number(number: str) -> str:
     number = number.strip()
     if not number or len(number) > 80 or not number.isascii() or not number.isdecimal():
@@ -129,12 +150,20 @@ class Library:
         self.path = root / "library.sqlite3"
         with self.connect() as db:
             db.executescript(SCHEMA)
-            columns = {row["name"] for row in db.execute("PRAGMA table_info(photos)")}
-            for column, kind in (("box", "TEXT"), ("origin", "TEXT"), ("verified", "INTEGER NOT NULL DEFAULT 0"),
-                                 ("set_aside", "INTEGER NOT NULL DEFAULT 0"),
-                                 ("redundant", "INTEGER NOT NULL DEFAULT 0")):
-                if column not in columns:
-                    db.execute(f"ALTER TABLE photos ADD COLUMN {column} {kind}")
+            taken = (("captured_on", "TEXT"), ("captured_known", "INTEGER NOT NULL DEFAULT 0"), ("side", "TEXT"))
+            for table, added in (
+                    ("photos", (("box", "TEXT"), ("origin", "TEXT"), ("verified", "INTEGER NOT NULL DEFAULT 0"),
+                                ("set_aside", "INTEGER NOT NULL DEFAULT 0"),
+                                ("redundant", "INTEGER NOT NULL DEFAULT 0"), *taken)),
+                    ("pending_views", taken)):
+                columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                for column, kind in added:
+                    if column not in columns:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+            # Photos from before capture days were kept: taken on their upload day at the latest.
+            db.execute("UPDATE photos SET captured_on = substr(created_at, 1, 10) WHERE captured_on IS NULL")
+            db.execute("UPDATE pending_views SET captured_on = (SELECT substr(created_at, 1, 10) FROM pending "
+                       "WHERE id = pending_id) WHERE captured_on IS NULL")
         self._migrate_cows()
 
     def _migrate_cows(self) -> None:
@@ -173,43 +202,55 @@ class Library:
 
     @staticmethod
     def _cow(row: sqlite3.Row, coverage: dict | None = None) -> dict:
-        """A cow, with what her herd photos cover: how many days she was filmed, from which side, and what to film
+        """A cow, with what her herd photos cover: how many days she was surely filmed, from which side (and which
+        flank: "sides", "unknown" ones being for the operator to tell), and what to film
         next ("missions", most useful first). Set-aside photos count for nothing but their own mission."""
-        stats = coverage or {"days": set(), "views": dict.fromkeys(VIEWS, 0), "low_res": 0, "set_aside": 0,
-                             "active": 0}
+        stats = coverage or Library._no_coverage()
+        days, sides = distinct_days(list(stats["days"])), stats["sides"]
         missions = []
         if not stats["active"]:
             missions.append("none")
         else:
             if stats["active"] < FEW_PHOTOS:
                 missions.append("few")
-            if len(stats["days"]) < 2:
+            if days < 2:
                 missions.append("one_day")
             missions += [f"no_{view}" for view in VIEWS if not stats["views"][view]]
+            missing = [side for side in SIDES if not sides[side]]
+            if stats["views"]["flank"] and missing:
+                # A flank not told yet may be the missing one: ask before sending the operator to film.
+                missions += ["side_unknown"] if sides["unknown"] else [f"no_{side}" for side in missing]
             if 2 * stats["low_res"] >= stats["active"]:
                 missions.append("low_res")
         if stats["set_aside"]:
             missions.append("set_aside")
         return {**dict(row), "unnamed": bool(row["unnamed"]), "milk_exclusions": json.loads(row["milk_exclusions"]),
-                "days": len(stats["days"]), "views": stats["views"], "low_res": stats["low_res"],
+                "days": days, "views": stats["views"], "sides": sides, "low_res": stats["low_res"],
                 "set_aside": stats["set_aside"], "missions": missions}
 
     @staticmethod
+    def _no_coverage() -> dict:
+        return {"days": set(), "views": dict.fromkeys(VIEWS, 0), "sides": dict.fromkeys((*SIDES, "unknown"), 0),
+                "low_res": 0, "set_aside": 0, "active": 0}
+
+    @staticmethod
     def _coverage(db: sqlite3.Connection, cow_id: int | None = None) -> dict[int, dict]:
-        rows = db.execute("SELECT cow_id, width, height, box, created_at, set_aside FROM photos WHERE redundant = 0"
+        rows = db.execute("SELECT cow_id, width, height, box, captured_on, captured_known, side, set_aside FROM photos "
+                          "WHERE redundant = 0"
                           + (" AND cow_id = ?" if cow_id is not None else ""), () if cow_id is None else (cow_id,))
         stats: dict[int, dict] = {}
         for row in rows:
-            item = stats.setdefault(row["cow_id"], {"days": set(), "views": dict.fromkeys(VIEWS, 0), "low_res": 0,
-                                                    "set_aside": 0, "active": 0})
+            item = stats.setdefault(row["cow_id"], Library._no_coverage())
             if row["set_aside"]:
                 item["set_aside"] += 1
                 continue
-            box = json.loads(row["box"]) if row["box"] else None
-            width, height = (box[2] - box[0], box[3] - box[1]) if box else (row["width"], row["height"])
+            width, height = _cow_size(row)
             item["active"] += 1
-            item["days"].add(row["created_at"][:10])
-            item["views"][view_of(width, height)] += 1
+            item["days"].add((row["captured_on"], bool(row["captured_known"])))
+            view = view_of(width, height)
+            item["views"][view] += 1
+            if view == "flank":
+                item["sides"][row["side"] or "unknown"] += 1
             item["low_res"] += min(width, height) < LOW_RES
         return stats
 
@@ -330,7 +371,7 @@ class Library:
         set_aside, set_redundant)."""
         query = f"""
             SELECT p.id, p.cow_id, {COW_LABEL} AS cow, p.fingerprint, p.width, p.height, p.source, p.created_at, p.box,
-                   p.origin, p.verified, p.set_aside, p.redundant
+                   p.origin, p.verified, p.set_aside, p.redundant, p.captured_on, p.captured_known, p.side
             FROM photos p JOIN cows c ON c.id = p.cow_id
         """
         where = ["p.set_aside = 0 AND p.redundant = 0"] if active else []
@@ -341,8 +382,10 @@ class Library:
             rows = db.execute(query + (f" WHERE {' AND '.join(where)}" if where else "") + " ORDER BY p.id",
                               () if cow_id is None else (cow_id,))
             return [{**dict(row), "box": None if row["box"] is None else json.loads(row["box"]),
+                     "view": view_of(*_cow_size(row)),
                      "verified": bool(row["verified"]), "set_aside": bool(row["set_aside"]),
-                     "redundant": bool(row["redundant"])} for row in rows]
+                     "redundant": bool(row["redundant"]), "captured_known": bool(row["captured_known"])}
+                    for row in rows]
 
     def _flag_exactly(self, column: str, photo_ids: Iterable[int]) -> int:
         chosen = sorted(set(photo_ids))
@@ -389,22 +432,24 @@ class Library:
         return image.crop(tuple(photo["box"])) if photo["box"] else image
 
     def add_photo(self, cow_id: int, image: Image.Image, source: str, box: list[int] | None = None,
-                  origin: str | None = None) -> dict | None:
+                  origin: str | None = None, taken: dict | None = None) -> dict | None:
         """Store a normalized photo. Returns None when the exact image is already in the herd.
 
         `box` is where the cow is ([] when no cow was found); None leaves it to be located later. `origin` is one of
-        ORIGINS.
+        ORIGINS, `taken` when it was taken and the flank it shows (see _taken).
         """
+        day, known, side = _taken(taken)
         files: tuple[Path, ...] = ()
         try:
             with self.connect() as db:
                 if db.execute("SELECT 1 FROM cows WHERE id = ?", (cow_id,)).fetchone() is None:
                     raise NotFound("Cette vache n'existe plus.")
                 inserted = db.execute("""
-                    INSERT INTO photos (cow_id, fingerprint, width, height, source, created_at, box, origin)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (fingerprint) DO NOTHING
+                    INSERT INTO photos (cow_id, fingerprint, width, height, source, created_at, box, origin,
+                                        captured_on, captured_known, side)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (fingerprint) DO NOTHING
                 """, (cow_id, fingerprint(image), image.width, image.height, source, _now(),
-                      None if box is None else json.dumps(box), origin))
+                      None if box is None else json.dumps(box), origin, day, known, side))
                 if inserted.rowcount == 0:
                     return None
                 photo_id = inserted.lastrowid
@@ -418,10 +463,10 @@ class Library:
                 path.unlink(missing_ok=True)
             raise
         return {"id": photo_id, "cow_id": cow_id, "width": image.width, "height": image.height, "source": source,
-                "box": box, "origin": origin}
+                "box": box, "origin": origin, "captured_on": day, "captured_known": known, "side": side}
 
-    def enroll(self, cow_id: int | None, views: list[tuple[Image.Image, str]], origin: str | None = None) -> dict:
-        """Store cropped views of one cow as its photos; `cow_id` None makes them a new, unnamed cow.
+    def enroll(self, cow_id: int | None, views: list[tuple], origin: str | None = None) -> dict:
+        """Store cropped views of one cow as its photos, (image, source) or (image, source, taken: see _taken); `cow_id` None makes them a new, unnamed cow.
 
         A new cow whose views are all already in the herd is not kept: then "cow" is None. "photos" lists the ids
         added, so that an answer can be undone.
@@ -431,9 +476,10 @@ class Library:
             cow_id = self.create_cow(None)["id"]
         added, duplicates = [], 0
         try:
-            for image, source in views:
+            for image, source, *taken in views:
                 # Each view is already cropped to its cow, so the whole image is the cow.
-                photo = self.add_photo(cow_id, image, source, [0, 0, image.width, image.height], origin)
+                photo = self.add_photo(cow_id, image, source, [0, 0, image.width, image.height], origin,
+                                       *taken)
                 if photo is None:
                     duplicates += 1
                 else:
@@ -456,6 +502,17 @@ class Library:
                           (cow_id, photo_id)).rowcount == 0:
                 raise NotFound("Cette photo n'existe plus.")
 
+    def set_side(self, photo_id: int, side: str | None) -> None:
+        """Which flank a herd photo shows, "left" or "right" (None: not said)."""
+        with self.connect() as db:
+            if db.execute("UPDATE photos SET side = ? WHERE id = ?", (side, photo_id)).rowcount == 0:
+                raise NotFound("Cette photo n'existe plus.")
+
+    def set_pending_side(self, view_id: int, side: str | None) -> None:
+        with self.connect() as db:
+            if db.execute("UPDATE pending_views SET side = ? WHERE id = ?", (side, view_id)).rowcount == 0:
+                raise NotFound("Cette vue n'existe plus.")
+
     def delete_photo(self, photo_id: int) -> None:
         with self.connect() as db:
             if db.execute("DELETE FROM photos WHERE id = ?", (photo_id,)).rowcount == 0:
@@ -474,9 +531,9 @@ class Library:
     def pending_path(self, view_id: int, thumbnail: bool = False) -> Path:
         return self.pending_dir / f"{view_id}{'_thumb' if thumbnail else ''}.jpg"
 
-    def add_pending(self, source: str, views: list[tuple[bytes | Image.Image, str]], *, reason: str | None,
+    def add_pending(self, source: str, views: list[tuple], *, reason: str | None,
                     reads: list[dict], model_id: str | None, vector: np.ndarray | None) -> dict:
-        """Queue a cow. `views` are JPEG files (or images); `reads` are her ear-tag readings ({"view": the view read,
+        """Queue a cow. `views` are JPEG files (or images) as in enroll(); `reads` are her ear-tag readings ({"view": the view read,
         "number", "score", "good"}, see eartags.decide)."""
         with self.connect() as db:
             pending_id = db.execute(
@@ -486,7 +543,7 @@ class Library:
         self.extend_pending(pending_id, views, reads)
         return self.pending_item(pending_id)
 
-    def extend_pending(self, pending_id: int, views: list[tuple[bytes | Image.Image, str]], reads: list[dict] = (),
+    def extend_pending(self, pending_id: int, views: list[tuple], reads: list[dict] = (),
                        vector: np.ndarray | None = None, model_id: str | None = None) -> None:
         """Add views of a queued cow seen again (PENDING_VIEWS at most), their tag readings, and her embedding, now
         averaged over both sightings. JPEG views are stored as they are: identified later, they give the same herd
@@ -499,15 +556,17 @@ class Library:
                     raise NotFound("Cette vache a déjà été identifiée.")
                 ids = []
                 kept = db.execute("SELECT COUNT(*) FROM pending_views WHERE pending_id = ?", (pending_id,)).fetchone()[0]
-                for view, source in views[:max(0, PENDING_VIEWS - kept)]:
+                for view, source, *taken in views[:max(0, PENDING_VIEWS - kept)]:
                     if isinstance(view, Image.Image):
                         with BytesIO() as buffer:
                             view.save(buffer, format="JPEG", quality=95)
                             view = buffer.getvalue()
                     with Image.open(BytesIO(view)) as image:
                         thumbnail = image.convert("RGB")
-                    view_id = db.execute("INSERT INTO pending_views (pending_id, source, width, height) VALUES (?, ?, ?, ?)",
-                                         (pending_id, source, thumbnail.width, thumbnail.height)).lastrowid
+                    view_id = db.execute(
+                        "INSERT INTO pending_views (pending_id, source, width, height, captured_on, captured_known, side) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)", (pending_id, source, thumbnail.width, thumbnail.height,
+                                                         *_taken(taken[0] if taken else None))).lastrowid
                     ids.append(view_id)
                     written += [self.pending_path(view_id), self.pending_path(view_id, thumbnail=True)]
                     written[-2].write_bytes(view)
@@ -529,11 +588,12 @@ class Library:
             raise
 
     def _pending(self, db: sqlite3.Connection, row: sqlite3.Row) -> dict:
-        views = db.execute("SELECT id, source, width, height FROM pending_views WHERE pending_id = ? ORDER BY id",
-                           (row["id"],)).fetchall()
+        views = db.execute("SELECT id, source, width, height, captured_on, captured_known, side FROM pending_views "
+                           "WHERE pending_id = ? ORDER BY id", (row["id"],)).fetchall()
         return {"id": row["id"], "source": row["source"], "created_at": row["created_at"], "reason": row["reason"],
                 "reads": json.loads(row["tags"])["reads"], "model_id": row["model_id"],
-                "views": [dict(view) for view in views]}
+                "views": [{**dict(view), "captured_known": bool(view["captured_known"]),
+                           "view": view_of(view["width"], view["height"])} for view in views]}
 
     def pending_items(self) -> list[dict]:
         with self.connect() as db:
@@ -561,14 +621,15 @@ class Library:
             db.execute("UPDATE pending SET model_id = ?, vector = ? WHERE id = ?",
                        (model_id, vector.astype("<f4").tobytes(), pending_id))
 
-    def pending_images(self, item: dict, keep: Iterable[int] | None = None) -> list[tuple[Image.Image, str]]:
-        """The views of a queued cow (only those in `keep` when given)."""
+    def pending_images(self, item: dict, keep: Iterable[int] | None = None) -> list[tuple[Image.Image, str, dict]]:
+        """The views of a queued cow, as enroll() takes them (only those in `keep` when given)."""
         chosen = None if keep is None else set(keep)
         images = []
         for view in item["views"]:
             if chosen is None or view["id"] in chosen:
                 with Image.open(self.pending_path(view["id"])) as source:
-                    images.append((source.convert("RGB"), view["source"]))
+                    images.append((source.convert("RGB"), view["source"],
+                                   {key: view[key] for key in ("captured_on", "captured_known", "side")}))
         return images
 
     def delete_pending(self, pending_id: int) -> None:

@@ -1,4 +1,4 @@
-import { ACTIVE, TOUCH, h, localTools, refresh, store, watchJob, put } from "./core.js";
+import { ACTIVE, TOUCH, h, hydrate, localTools, refresh, store, toast, watchJob, put } from "./core.js";
 import herdView from "./herd.js";
 import identifyView from "./identify.js";
 import modelsView from "./models.js";
@@ -15,8 +15,19 @@ view.before(banner);
 let cleanup;
 let showLocalTools = false;
 const routeParts = () => location.hash.replace(/^#\/?/, "").split("/");
+// How often a server that stopped answering is asked again (sw.js answers from its copies for 30 s after a failure).
+const RETRY_MS = 35_000;
+// Where the herd list was scrolled to when one of its cows was opened: coming back finds the same place.
+let shown = null;
+let listScroll = 0;
+history.scrollRestoration = "manual";
 
 function route() {
+  const target = location.hash;
+  const intoCow = /^#\/herd\/?$/.test(shown) && /^#\/herd\/./.test(target);
+  const backToList = /^#\/herd\/./.test(shown) && /^#\/herd\/?$/.test(target);
+  if (intoCow) listScroll = window.scrollY;
+  shown = target;
   const [name, param] = routeParts();
   const key = Object.hasOwn(VIEWS, name) && (!LOCAL_VIEWS.has(name) || showLocalTools) ? name : "identify";
   cleanup?.();
@@ -30,7 +41,12 @@ function route() {
     if (current) tab.setAttribute("aria-current", "page");
     else tab.removeAttribute("aria-current");
   }
-  window.scrollTo({ top: 0 });
+  window.scrollTo({ top: backToList ? listScroll : 0 });
+}
+
+// The tab already open goes back to the top of its page.
+for (const tab of document.querySelectorAll("[data-tab]")) {
+  tab.addEventListener("click", () => { if (tab.getAttribute("href") === location.hash) window.scrollTo({ top: 0, behavior: "smooth" }); });
 }
 
 function renderStatus() {
@@ -47,7 +63,7 @@ function renderOffline() {
   banner.hidden = !store.offline && !store.outbox;
   const waiting = store.outbox ? ` ${store.outbox === 1 ? "1 réponse attend" : `${store.outbox} réponses attendent`} sur ${TOUCH ? "ce téléphone" : "cet appareil"} d'être ${store.outbox === 1 ? "envoyée" : "envoyées"} au serveur.` : "";
   if (store.offline) {
-    put(banner, h("span", {}, `Serveur éteint ou hors de portée. Dans Identifier, les photos et le mode En direct peuvent toujours reconnaître les vaches sur ${TOUCH ? "ce téléphone" : "cet appareil"} avec le troupeau enregistré.${waiting} `),
+    put(banner, h("span", {}, h("strong", {}, "Hors ligne. "), `Troupeau et consignes de lait : dernière copie enregistrée.${waiting} `),
       h("a", { href: "/offline" }, "Démarrer le serveur"));
   } else if (store.outbox) {
     put(banner, h("span", {}, waiting.trim()));
@@ -57,10 +73,15 @@ function renderOffline() {
 // Answers given while the server was out of reach leave as soon as it answers again.
 let wasOffline = store.offline;
 store.subscribe(() => {
-  if (wasOffline && !store.offline) flush();
+  const back = wasOffline && !store.offline;
   wasOffline = store.offline;
+  if (!back) return;
+  flush();
+  refresh("cows", "modelOptions").catch(() => {});
 });
-window.addEventListener("online", () => flush());
+const retry = () => { if (store.offline && !document.hidden) refresh("status").catch(() => {}); };
+setInterval(retry, RETRY_MS);
+window.addEventListener("online", () => { retry(); flush(); });
 
 store.subscribe(() => {
   const available = localTools();
@@ -72,6 +93,9 @@ store.subscribe(() => {
 store.subscribe(renderStatus);
 store.subscribe(renderOffline);
 window.addEventListener("hashchange", route);
+// The herd as last seen comes first, then the server's answer (each view asks for what it shows).
+await hydrate();
+store.emit();
 route();
 if (globalThis.indexedDB) count();
 refresh("status").then(() => {
@@ -82,23 +106,16 @@ refresh("status").then(() => {
 // Shows the offline page (with its start button) instead of the browser's error when the server is off, and keeps
 // the app itself, the herd lists and the on-device runtime so that identification works without the server.
 navigator.serviceWorker?.register("/sw.js").catch(() => {});
+navigator.serviceWorker?.addEventListener("message", (event) => {
+  if (event.data === "updated") toast("Nouvelle version disponible.", "info", { label: "Actualiser", run: () => location.reload() });
+});
+// Asks the phone not to clear the kept herd and models when it runs short of space (granted to installed apps).
+if (TOUCH) navigator.storage?.persist?.().catch(() => {});
 
-// The server switches itself off after 30 idle minutes. Back from a long break, a server that no longer
-// answers reloads the page, which the service worker turns into the offline page.
+// The server switches itself off after 30 idle minutes, and the herd may have changed on another device: back from a
+// long break, ask again. Without an answer the app goes on with its kept copies and says so.
 let hiddenAt = 0;
-document.addEventListener("visibilitychange", async () => {
-  if (document.hidden) {
-    hiddenAt = Date.now();
-    return;
-  }
-  if (!hiddenAt || Date.now() - hiddenAt < 5 * 60_000) return;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
-  try {
-    await fetch("/manifest.json", { cache: "no-store", signal: controller.signal });
-  } catch {
-    location.reload();
-  } finally {
-    clearTimeout(timer);
-  }
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) hiddenAt = Date.now();
+  else if (hiddenAt && Date.now() - hiddenAt >= 5 * 60_000) refresh("status", "cows").catch(() => {});
 });
